@@ -1,6 +1,6 @@
 # https://developers.home-assistant.io/docs/add-ons/configuration#add-on-config
 name: Music Assistant Alexa API pilot
-version: "2026.12.2.12"
+version: "2026.12.2.13"
 slug: ma_alexa_api_pilot
 description: Music Assistant Alexa API pilot
 url: "https://github.com/codexterous/music-assistant-alexa-api/tree/dashboard-music-addon/music-assistant-alexa-api"
@@ -40,6 +40,8 @@ schema:
   dashboard_music_handoff_phrase: "str?"
   dashboard_music_handoff_entity: "str?"
   dashboard_music_webhook_id: "password?"
+  dashboard_music_link_secret: "password?"
+  dashboard_music_redirects: "str?"
   lwa_client_id: "str?"
   lwa_client_secret: "password?"
   skill_certificate_type: "list(Trusted|Wildcard|SelfSigned)?"

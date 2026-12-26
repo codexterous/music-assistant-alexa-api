@@ -3,6 +3,7 @@
 import logging
 from urllib.parse import urlsplit
 
+import dashboard_link
 import dashboard_music
 import shared_store
 from app_settings import get_setting
@@ -71,6 +72,11 @@ def push_url():
         # the custom skill's shared metadata and APL transport state.
         if payload.get("canSkipSpeech") is not True:
             return jsonify({"status": "ok", "pageLive": False})
+        # An unlinked provider can cause Alexa to start unrelated music. Wait for
+        # the first authenticated grant before invoking the Whole Home routine.
+        if dashboard_link.awaiting_link():
+            logger.warning("Link Dashboard Music in Alexa before starting the group")
+            return jsonify({"error": "Link Dashboard Music in Alexa first."}), 409
         if not dashboard_music.launch(payload, stream_url, image_url):
             return jsonify({"error": "Native Alexa queue launch failed"}), 503
         return jsonify({"status": "ok", "pageLive": True})
