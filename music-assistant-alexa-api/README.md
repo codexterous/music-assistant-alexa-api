@@ -1,4 +1,4 @@
-﻿# Dashboard Music pilot
+# Dashboard Music pilot
 
 This is the maintained skill fork for the existing Home Assistant
 `ma_alexa_api_pilot` app. It starts at upstream release `v2026.12.2` and carries
@@ -23,33 +23,66 @@ names without digests, so the pinned base belongs in the Dockerfile. Keep the ap
 slug and ingress ports stable when exporting an in-place upgrade. Bump the
 pilot version before exporting a new package.
 
-Export a committed revision with `python scripts/export_dashboard_music_pilot.py
-DESTINATION --ref REF --fixture-base HTTPS_DIRECTORY`. Without a fixture base,
-the native endpoint stays disabled. The build does not package any local or
-untracked files. The four test assets are `first.mp3`, `second.mp3`,
-`first.png`, and `second.png`. Use separate finite, authorized test fixtures
-with the durations and dimensions in `app/dashboard_music_http.py`.
-
-Add this repository in Home Assistant's app store to install the packaged
-pilot. The suffix selects the distribution branch.
-
-`https://github.com/codexterous/music-assistant-alexa-api#dashboard-music-addon`
-
-Set `dashboard_music_fixture_base` in the installed app's Configuration tab.
-A new repository URL gives the app a different Supervisor identity. Take a
-partial backup of the running pilot and plan the settings handover before
-starting this one. Only one app can use the host's port 5000. Check the new
-app's health and a single Echo after the handover.
+Export a committed revision with
+`python scripts/export_dashboard_music_pilot.py DESTINATION --ref REF`.
+The build packages tracked files only. The Home Assistant app store uses
+`https://github.com/codexterous/music-assistant-alexa-api#dashboard-music-addon`.
 
 For a repository migration, stage `app-settings.json`, `device_players.json`,
 `skill-deployment.json`, and `skill-access.json` from an app-only backup in the
 new app's protected configuration directory. Create the `ready` marker after
 verifying all four files. Startup imports the snapshot into the app's private
-data directory before it binds a port. Keep the staged copy private. Remove it
-after verifying the import and the existing Echo playback. The development Music Skill manifest uses
-`POST /ma-alexa-skill/dashboard-music` and keeps its own skill ID. Test the
-phrase **speaker check** on Whole Home and check sync, per-track artwork and
-elapsed time, and touch and voice controls on the member Shows. Enable the
-development skill on the account that owns the group.
+data directory before it binds a port. Check health and single-Echo playback
+after the handover.
+
+## Native queue for one Alexa group
+
+Use the public Music Skill endpoint `POST /ma-alexa-skill/dashboard-music`.
+Enable the development skill on the Amazon account that owns the speaker
+group. Set these values in the pilot's Configuration tab.
+
+| Option | Value |
+| --- | --- |
+| `dashboard_music_player_id` | Music Assistant's player ID for the Alexa group |
+| `dashboard_music_handoff_phrase` | Name of the launch alias in the development skill catalog |
+| `dashboard_music_handoff_entity` | Catalog entity ID of that alias |
+| `dashboard_music_webhook_id` | Random secret of at least 32 URL-safe characters shared with the local HA automation |
+
+In Home Assistant, create a webhook-triggered automation with the same secret.
+Limit the trigger to local POST requests. The action sends a fixed command to
+a physical Echo in the group. Alexa groups accept native playback but do not
+accept the initial text command themselves. Use the existing Alexa Media
+Player integration for this action.
+
+```yaml
+alias: Dashboard Music Whole Home handoff
+triggers:
+  - trigger: webhook
+    webhook_id: !secret dashboard_music_webhook_id
+    local_only: true
+    allowed_methods: [POST]
+actions:
+  - action: media_player.play_media
+    target:
+      entity_id: media_player.echo_group_member
+    data:
+      media_content_type: custom
+      media_content_id: ask Dashboard Music to play the launch alias on Whole Home
+mode: single
+```
+
+The catalog entry is an alias Alexa can resolve. The selected Music Assistant
+queue supplies all track order, titles, durations, artwork, and audio URLs.
+The app reads it with the existing Music Assistant control API URL and token.
+Only the opted-in player's playback pushes launch this path. The app uses the
+MA 2.11 MP3 `/single/` route for each item in the current session. Its public
+audio host must allow these paths.
+
+The pilot snapshots up to 500 items and keeps the latest launch only. Queue
+edits or new Endless Mix tracks after launch aren't included in that snapshot.
+Alexa can ask for Next while it buffers, so the app returns the next item
+without issuing any command to Music Assistant. The app does not infer actual
+progress from queue lookups. Verify native playback and controls on the Echoes
+separately from HA accepting the launch command.
 
 [Amazon Music Skill API](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-reference-overview.html)

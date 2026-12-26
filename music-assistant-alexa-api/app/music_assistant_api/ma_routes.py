@@ -3,6 +3,7 @@
 import logging
 from urllib.parse import urlsplit
 
+import dashboard_music
 import shared_store
 from app_settings import get_setting
 from flask import jsonify, request
@@ -64,6 +65,16 @@ def push_url():
     player_id = (
         payload.get("playerId") if isinstance(payload.get("playerId"), str) else None
     )
+    if dashboard_music.is_target(player_id):
+        # MA also posts metadata for the current stream. Only the playback
+        # push can launch a new native queue. Keep these group pushes out of
+        # the custom skill's shared metadata and APL transport state.
+        if payload.get("canSkipSpeech") is not True:
+            return jsonify({"status": "ok", "pageLive": False})
+        if not dashboard_music.launch(payload, stream_url, image_url):
+            return jsonify({"error": "Native Alexa queue launch failed"}), 503
+        return jsonify({"status": "ok", "pageLive": True})
+
     version = shared_store.set_ma(
         {
             "streamUrl": stream_url,
