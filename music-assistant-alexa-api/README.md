@@ -40,11 +40,11 @@ after the handover.
 Keep the skill in development with an en-US voice model. The development
 account must own or have test access on the Echoes. The supported Amazon
 console setup uses an AWS Lambda ARN. This deployment instead stores the
-HTTPS endpoint through Alexa Skill Management API, which can save the URL
-even when the console's endpoint field rejects it. Saving the manifest and
-reaching the HTTPS listener are separate from Amazon delivering a signed
-Music directive. Until a real directive arrives, treat HTTPS delivery as
-unverified. Use the certificate type that matches the public host.
+HTTPS endpoint through Alexa Skill Management API. Both the console and the
+development manifest schema require an ARN for the Music model. Amazon accepted
+the HTTPS registration and delivered signed Search requests with a valid user
+token. Verify Playback.Initiate separately. Use the certificate type that
+matches the public host.
 
 Set the endpoint path to POST /ma-alexa-skill/dashboard-music. Enable exactly
 the interfaces and requests the pilot implements.
@@ -91,13 +91,15 @@ unlinked request falling through to another music service. A successful Search
 alone does not confirm playback. Check for Initiate and group player activity.
 Cycling development enablement can drop the account link.
 
-In Home Assistant, create a webhook-triggered automation with the same secret.
-Limit the trigger to local POST requests. The action sends a fixed command to
-a physical Echo in the group. Alexa groups accept native playback but do not accept the initial
-command themselves. For Alexa+, create a routine with the Custom action
-"play music on Dashboard Music in the Whole Home group" and select a physical
-Echo in the group. Invoke that routine through the existing Alexa Media Player
-integration. An older text command can resolve the same words differently.
+### Launch the group
+
+In Home Assistant, use the local webhook secret for the trigger. Send one
+explicit playlist request to a physical Echo in the group through Alexa Media
+Player. In this pilot, Speaker Check is the registered playlist alias for the
+pending queue. The example uses Amazon's provider-first playlist syntax.
+Alexa+ can route a generic music request to another provider even after
+Dashboard Music receives Search. Check the member's command history alongside
+the signed callbacks before repeating a failed launch.
 
 ```yaml
 alias: Dashboard Music Whole Home handoff
@@ -111,8 +113,8 @@ actions:
     target:
       entity_id: media_player.echo_group_member
     data:
-      media_content_type: routine
-      media_content_id: Dashboard Music Whole Home
+      media_content_type: custom
+      media_content_id: play the Dashboard Music playlist Speaker Check in Whole Home
 mode: single
 ```
 
