@@ -29,8 +29,16 @@ untracked files. The four test assets are `first.mp3`, `second.mp3`,
 `first.png`, and `second.png`. Use separate finite, authorized test fixtures
 with the durations and dimensions in `app/dashboard_music_http.py`.
 
-Back up the existing app before updating. Check the existing app's health and
-a single Echo after the upgrade. The development Music Skill manifest uses
+Add this repository in Home Assistant's app store to install the packaged
+pilot. The suffix selects the distribution branch.
+
+`https://github.com/codexterous/music-assistant-alexa-api#dashboard-music-addon`
+
+Set `dashboard_music_fixture_base` in the installed app's Configuration tab.
+A new repository URL gives the app a different Supervisor identity. Take a
+partial backup of the running pilot and plan the settings handover before
+starting this one. Only one app can use the host's port 5000. Check the new
+app's health and a single Echo after the handover. The development Music Skill manifest uses
 `POST /ma-alexa-skill/dashboard-music` and keeps its own skill ID. Test the
 phrase **speaker check** on Whole Home and check sync, per-track artwork and
 elapsed time, and touch and voice controls on the member Shows. Enable the

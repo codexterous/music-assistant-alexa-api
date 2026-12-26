@@ -49,3 +49,11 @@ def test_native_endpoint_requires_configuration(
     monkeypatch.delenv("DASHBOARD_MUSIC_FIXTURE_BASE", raising=False)
     response = client.post("/dashboard-music", json={})
     assert response.status_code == 404
+
+
+def test_bad_fixture_url_keeps_the_development_endpoint_disabled(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """Reject a malformed store configuration without affecting the running app."""
+    monkeypatch.setenv("DASHBOARD_MUSIC_FIXTURE_BASE", "https://[broken")
+    assert client.post("/dashboard-music", json={}).status_code == 404

@@ -17,7 +17,10 @@ _request_verifier = RequestVerifier()
 def _demo_tracks() -> tuple[DemoTrack, DemoTrack] | None:
     """Resolve the fixed fixtures from the deployment's configured HTTPS base."""
     base: str = os.environ.get("DASHBOARD_MUSIC_FIXTURE_BASE", "").strip().rstrip("/")
-    url = urlsplit(base)
+    try:
+        url = urlsplit(base)
+    except ValueError:
+        return None
     if (
         url.scheme != "https"
         or not url.hostname
