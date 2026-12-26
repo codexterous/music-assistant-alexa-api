@@ -323,7 +323,9 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             # Alexa account. Later searches can retry only from that account.
             _owner = user
             logger.info("Alexa resolved the native queue handoff")
-            return resolved(playback, "Dashboard Music")
+            # Alexa displays the catalog playlist name. The content ID still
+            # identifies this launch so only the selected MA queue can play.
+            return resolved(playback, phrase or "Dashboard Music")
 
         if _owner != user:
             return error("CONTENT_NOT_FOUND", "There is no active dashboard queue.")

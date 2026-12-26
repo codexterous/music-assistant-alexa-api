@@ -1,4 +1,4 @@
-# The pinned release supplies the same patched Alexa SDK used by the running pilot.
+# The pinned release supplies the patched Alexa SDK used by the running app.
 FROM ghcr.io/timlaing/music-assistant-skill:v2026.12.2@sha256:b2e0acd89d30df6a2829581306b8aef4d508b94c28e1349880d06167d6088fc4
 
 RUN /app/venv/bin/pip install --no-cache-dir gunicorn==26.2.0
