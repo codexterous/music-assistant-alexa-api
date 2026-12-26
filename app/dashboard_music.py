@@ -361,7 +361,7 @@ async def _play_replacement(queue_id: str, item_id: str) -> None:
 
 def _accept_skip_push(payload: Mapping[str, object], stream_url: str) -> bool | None:
     """Match a replacement stream push, or return None for an ordinary launch."""
-    global _playback, _search_deadline, _initiated_at, _observation
+    global _playback, _search_deadline, _initiated_at, _observation, _skip_request
     path = QUEUE_PATH.search(urlsplit(stream_url).path)
     if not _https(stream_url) or path is None or path[2] != payload.get("playerId"):
         return None
@@ -377,13 +377,17 @@ def _accept_skip_push(payload: Mapping[str, object], stream_url: str) -> bool | 
             return None
 
         if _playback is not request.before:
-            # Accept a repeat of the adopted push. A push from a superseded
-            # skip cannot replace a newer player session.
-            return (
-                _playback is not None
-                and _playback.content_id == request.before.content_id
-                and _playback.stream_session == path[1]
-            )
+            if _playback is None or _playback.content_id != request.before.content_id:
+                # The queue was replaced before the skip could take effect.
+                return False
+            if _playback.stream_session == path[1]:
+                return True
+
+            # The matching skip already completed. A dashboard seek in its
+            # track has the same item ID but an entirely new MA stream session.
+            # Treat it as a new launch rather than a duplicate of the skip.
+            _skip_request = None
+            return None
         if now >= request.deadline or path[1] == request.before.stream_session:
             return False
 

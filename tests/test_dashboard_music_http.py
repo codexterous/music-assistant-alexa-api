@@ -215,8 +215,8 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
     must replace the old MA stream so a single-stream provider can open the
     requested item. The MA push should feed the existing Alexa player, and a
     repeated callback for the same source item must not advance it again.
-    A push after Alexa's response budget must fail without launching audio
-    through the Home Assistant routine.
+    A late push must fail without launching audio. After a successful skip,
+    a dashboard seek in the new track can still start its own MA session.
     """
     _configure(monkeypatch)
     monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
@@ -233,7 +233,6 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
         """Open the Alexa queue once through Home Assistant's launch path."""
         nonlocal content_id, starts
         starts += 1
-        assert starts == 1
         search = client.post(SKILL_PATH, json=_search()).json
         content_id = search["payload"]["content"]["id"]
         initiate = _directive(
@@ -294,6 +293,19 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
             assert item["id"] == "item-c"
     assert replacements == ["item-c"]
     assert starts == 1
+
+    if not late:
+        # A tablet seek keeps the queue item but MA gives it a new session.
+        # This push needs the normal launch because Alexa has no group seek API.
+        seek = {
+            **_push(),
+            "streamUrl": START.replace("/session/", "/seek/").replace(
+                "/item-b/", "/item-c/"
+            ),
+            "elapsedMs": 15_000,
+        }
+        assert client.post(PUSH_PATH, auth=AUTH, json=seek).status_code == 200
+        assert starts == 2
 
 
 def test_ambiguous_webhook_failure_discards_the_pending_launch(
