@@ -42,7 +42,9 @@ logger = logging.getLogger(__name__)
 QUEUE_PATH = re.compile(r"/(?:flow|single)/([^/]+)/([^/]+)/([^/]+)/([^/]+[.]mp3)$")
 OPTIONS_PATH = Path("/data/options.json")
 SEARCH_WINDOW = 20
-SNAPSHOT_LIFETIME = 3600
+# Keep the latest MA session available for GetItem after Alexa's one-hour
+# descriptor cache expires. A newer start still replaces this snapshot.
+SNAPSHOT_LIFETIME = 4 * 3600
 QUEUE_PAGE_SIZE = 500
 
 # One worker shares snapshots between MA push and Alexa callback threads.

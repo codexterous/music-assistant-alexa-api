@@ -1,10 +1,12 @@
 """Verify the real queue handoff through both Flask entry points."""
 
 from collections.abc import Mapping
+from datetime import datetime, timedelta
 
 import dashboard_music
 from dashboard_music_http import _request_verifier
 from flask.testing import FlaskClient
+from freezegun import freeze_time
 from pytest import MonkeyPatch
 
 GROUP = "music-assistant-group"
@@ -205,3 +207,72 @@ def test_native_endpoint_requires_configuration(
     """Keep the optional native endpoint closed before a group is configured."""
     monkeypatch.setattr(dashboard_music, "_player", lambda: "")
     assert client.post(SKILL_PATH, json={}).status_code == 404
+
+
+def test_get_item_renews_the_same_active_queue_item(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    Alexa may refresh a cached stream after its advertised hour expires.
+    Give the linked account a new descriptor for the same item and MA session.
+    A new Alexa account or a replaced queue cannot claim the old item.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(dashboard_music, "_dispatch", lambda: None)
+
+    def verify(headers: Mapping[str, str], raw_body: str, envelope: None) -> None:
+        """Stand in for a successful verification of an Alexa directive."""
+        assert raw_body and envelope is None
+
+    monkeypatch.setattr(_request_verifier, "verify", verify)
+    with freeze_time("2026-12-26T19:00:00Z", real_asyncio=True) as clock:
+        assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+        resolved = client.post(SKILL_PATH, json=_search()).json
+        content_id = resolved["payload"]["content"]["id"]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        first = client.post(SKILL_PATH, json=initiate).json["payload"][
+            "playbackMethod"
+        ]["firstItem"]
+
+        clock.tick(timedelta(minutes=65))
+        reference = {
+            "namespace": "Alexa.Audio.PlayQueue",
+            "name": "item",
+            "value": {
+                "contentId": content_id,
+                "queueId": content_id,
+                "id": first["id"],
+            },
+        }
+        payload = {"targetItemReference": reference}
+        request = _directive("Alexa.Media.PlayQueue", "GetItem", payload)
+        response = client.post(SKILL_PATH, json=request).json
+        assert response["header"]["namespace"] == "Alexa.Audio.PlayQueue"
+        assert response["header"]["name"] == "GetItem.Response"
+        refreshed = response["payload"]["item"]
+        assert refreshed["id"] == first["id"]
+        assert refreshed["stream"]["uri"] == first["stream"]["uri"]
+        assert datetime.fromisoformat(
+            refreshed["stream"]["validUntil"]
+        ) > datetime.fromisoformat(first["stream"]["validUntil"])
+
+        other_user = _directive(
+            "Alexa.Media.PlayQueue", "GetItem", payload, "account-b"
+        )
+        assert (
+            client.post(SKILL_PATH, json=other_user).json["payload"]["type"]
+            == "CONTENT_NOT_FOUND"
+        )
+
+        assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+        assert (
+            client.post(SKILL_PATH, json=_search()).json["payload"]["content"]["id"]
+            != content_id
+        )
+        assert (
+            client.post(SKILL_PATH, json=request).json["payload"]["type"]
+            == "ITEM_NOT_FOUND"
+        )

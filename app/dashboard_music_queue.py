@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from time import monotonic
 from typing import Any, cast
 from uuid import uuid4
 
@@ -10,6 +11,8 @@ SEARCH = "Alexa.Media.Search"
 PLAYBACK = "Alexa.Media.Playback"
 AUDIO_QUEUE = "Alexa.Audio.PlayQueue"
 MEDIA_QUEUE = "Alexa.Media.PlayQueue"
+# Alexa may cache this descriptor before requesting the track.
+ITEM_CACHE_SECONDS = 3600
 
 
 @dataclass(frozen=True)
@@ -23,9 +26,10 @@ class Track:
     duration_ms: int
     artists: tuple[str, ...]
 
-    def queue_item(self, content_id: str, index: int, count: int) -> dict[str, object]:
+    def queue_item(
+        self, content_id: str, index: int, count: int, expires: datetime
+    ) -> dict[str, object]:
         """Build the item Alexa can buffer before it finishes the prior track."""
-        expires = datetime.now(UTC) + timedelta(hours=1)
         metadata: dict[str, object] = {
             "type": "TRACK",
             "name": _spoken_name(self.title),
@@ -62,7 +66,13 @@ class Playback:
 
     def item(self, index: int) -> dict[str, object]:
         """Describe a track at its position in this playback snapshot."""
-        return self.tracks[index].queue_item(self.content_id, index, len(self.tracks))
+        # GetItem can renew the descriptor while this snapshot is still
+        # current. Never advertise a descriptor beyond the snapshot's life.
+        remaining = min(ITEM_CACHE_SECONDS, max(0, self.expires_at - monotonic()))
+        expires = datetime.now(UTC) + timedelta(seconds=remaining)
+        return self.tracks[index].queue_item(
+            self.content_id, index, len(self.tracks), expires
+        )
 
 
 def obj(value: object) -> Mapping[str, object]:
@@ -165,14 +175,19 @@ def handle_playback(
         (AUDIO_QUEUE, "GetNextItem"),
         (AUDIO_QUEUE, "GetPreviousItem"),
         (MEDIA_QUEUE, "GetView"),
+        (MEDIA_QUEUE, "GetItem"),
     ):
         return error(
             "INVALID_DIRECTIVE", "Dashboard Music does not handle this directive."
         )
 
-    # GetView wraps the same track reference the Audio.PlayQueue requests send
-    # directly. Both carry the original content ID and the item Alexa is on.
-    reference = obj(payload.get("currentItemReference"))
+    # Media.PlayQueue wraps the reference that Audio.PlayQueue sends
+    # directly. GetItem names a target track to refresh. GetView names the
+    # playing track that anchors the display window.
+    reference_field = (
+        "targetItemReference" if name == "GetItem" else "currentItemReference"
+    )
+    reference = obj(payload.get(reference_field))
     if namespace == MEDIA_QUEUE:
         reference = obj(reference.get("value"))
     if reference.get("contentId") != playback.content_id:
@@ -183,6 +198,11 @@ def handle_playback(
     )
     if index is None:
         return error("ITEM_NOT_FOUND", "The current track is outside this queue.")
+
+    if name == "GetItem":
+        # Alexa's item response uses Audio.PlayQueue even though its request
+        # arrives on Media.PlayQueue. Refreshing the item does not start MA.
+        return _event(AUDIO_QUEUE, "GetItem.Response", {"item": playback.item(index)})
 
     # GetNextItem is also a prefetch request. Derive its result from the
     # reference so two requests for the same track return the same neighbor.
@@ -207,7 +227,7 @@ def handle_playback(
 
     # The Alexa app only needs a small window around the playing item.
     first = index
-    last = min(index + 11, len(playback.tracks))
+    last = min(index + 10, len(playback.tracks))
     return _event(
         AUDIO_QUEUE,
         "GetView.Response",
