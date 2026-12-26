@@ -133,12 +133,17 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
     monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
     answer = client.post(PUSH_PATH, auth=AUTH, json=_push())
     assert answer.json == {"status": "ok", "pageLive": True}
-    content_id = searches[0]["payload"]["content"]["id"]
+    content = searches[0]["payload"]["content"]
+    content_id = content["id"]
     assert content_id != ALIAS
+    assert content["metadata"]["art"] == {
+        "sources": [{"url": "https://images.example.test/current.png"}]
+    }
     initiate = _directive("Alexa.Media.Playback", "Initiate", {"contentId": content_id})
-    first = client.post(SKILL_PATH, json=initiate).json["payload"]["playbackMethod"][
-        "firstItem"
-    ]
+    playback = client.post(SKILL_PATH, json=initiate).json["payload"]["playbackMethod"]
+    assert playback["rules"]["feedback"]["enabled"] is False
+    first = playback["firstItem"]
+    assert first["rules"]["feedbackEnabled"] is False
     assert first["id"] == "item-b"
     assert first["durationInMilliseconds"] == 31_000
     assert first["metadata"]["authors"][0]["name"]["display"] == "Artist"
@@ -166,9 +171,9 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
     previous = _directive(
         "Alexa.Audio.PlayQueue", "GetPreviousItem", {"currentItemReference": reference}
     )
-    assert (
-        client.post(SKILL_PATH, json=previous).json["payload"]["item"]["id"] == "item-a"
-    )
+    prior = client.post(SKILL_PATH, json=previous).json["payload"]["item"]
+    assert prior["id"] == "item-a"
+    assert prior["metadata"]["art"] == {"sources": []}
 
     other_user = _directive(
         "Alexa.Media.Playback", "Initiate", {"contentId": content_id}, "account-b"
