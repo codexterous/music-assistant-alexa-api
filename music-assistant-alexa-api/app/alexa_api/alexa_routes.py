@@ -5,6 +5,7 @@ import logging
 import time
 from pathlib import Path
 
+import dashboard_music
 import shared_store
 from app_settings import get_setting
 from flask import jsonify, request
@@ -136,6 +137,9 @@ def playback_state():
     player = request.args.get("player_id", "").strip()
     if not player:
         return jsonify({"error": "player_id is required"}), 400
+
+    if dashboard_music.is_target(player):
+        return jsonify(dashboard_music.playback_observation())
 
     report = shared_store.get_report(player)
     if report is not None:

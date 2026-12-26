@@ -328,7 +328,11 @@ def _check_app_basic_auth():
         return Response("Open this page through Home Assistant ingress", 403)
     # These two handlers enforce the one-time PIN and Alexa's dedicated client
     # credentials. The private code generator remains behind trusted ingress.
-    if request.endpoint in ("dashboard_link.authorize", "dashboard_link.token"):
+    if request.endpoint in (
+        "dashboard_link.authorize",
+        "dashboard_link.token",
+        "dashboard_music.report_playback",
+    ):
         return None
     # Allow the scoped artwork proxy to be called without app-level auth.
     if (
