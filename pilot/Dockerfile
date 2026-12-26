@@ -9,9 +9,7 @@ COPY gunicorn.conf.py /app/gunicorn.conf.py
 COPY rootfs /
 RUN chmod 0755 /usr/local/bin/entrypoint.sh
 
-ARG DASHBOARD_MUSIC_FIXTURE_BASE=""
-ENV DASHBOARD_MUSIC_FIXTURE_BASE=$DASHBOARD_MUSIC_FIXTURE_BASE \
-    LOCALE="en-US" \
+ENV LOCALE="en-US" \
     MA_HOSTNAME="" \
     PORT="5000" \
     QUIET_HTTP="1" \

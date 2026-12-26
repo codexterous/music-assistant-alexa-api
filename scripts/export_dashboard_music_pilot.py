@@ -2,27 +2,15 @@
 
 import argparse
 import io
-import json
 import shutil
 import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
-from urllib.parse import SplitResult, urlsplit
 
 
-def export_pilot(ref: str, destination: Path, fixture_base: str) -> None:
+def export_pilot(ref: str, destination: Path) -> None:
     """Stage only tracked source so a build cannot carry workstation secrets."""
-    url: SplitResult = urlsplit(fixture_base)
-    if fixture_base and (
-        url.scheme != "https"
-        or not url.hostname
-        or url.username is not None
-        or url.password is not None
-        or url.query
-        or url.fragment
-    ):
-        raise ValueError("The fixture base must be an HTTPS URL without credentials.")
     if destination.exists():
         raise FileExistsError("Choose a new, empty export path.")
 
@@ -44,32 +32,16 @@ def export_pilot(ref: str, destination: Path, fixture_base: str) -> None:
         (staging / "app").rename(app / "app")
         (app / "repository.yaml").rename(package / "repository.yaml")
 
-        # The URL belongs to this installation. Keep it out of the fork while
-        # making the new endpoint live in the same build as the existing pilot.
-        build: Path = app / "build.yaml"
-        metadata: str = build.read_text(encoding="utf-8")
-        marker: str = '  DASHBOARD_MUSIC_FIXTURE_BASE: ""'
-        if metadata.count(marker) != 1:
-            raise ValueError("Could not find the pilot fixture setting in build.yaml.")
-        build.write_text(
-            metadata.replace(
-                marker, f"  DASHBOARD_MUSIC_FIXTURE_BASE: {json.dumps(fixture_base)}"
-            ),
-            encoding="utf-8",
-            newline="\n",
-        )
-
         shutil.move(package, destination)
 
 
 def main() -> None:
-    """Parse the release ref, target directory, and optional fixture location."""
+    """Parse the release ref and target directory."""
     parser: argparse.ArgumentParser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("destination", type=Path)
     parser.add_argument("--ref", default="HEAD")
-    parser.add_argument("--fixture-base", default="")
     args: argparse.Namespace = parser.parse_args()
-    export_pilot(args.ref, args.destination.resolve(), args.fixture_base)
+    export_pilot(args.ref, args.destination.resolve())
 
 
 if __name__ == "__main__":

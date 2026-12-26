@@ -19,26 +19,6 @@ export HA_INGRESS_ENABLED=true
 # A replacement pilot imports its verified snapshot before opening its listeners.
 /app/venv/bin/python /app/src/pilot_migration.py
 
-# Set this option in Home Assistant after installation so the public build
-# does not contain a household's fixture URL. Private builds may still supply
-# their own default through the Docker build argument.
-fixture_base=$(/app/venv/bin/python - <<'PYTHON'
-import json
-from pathlib import Path
-
-try:
-    options = json.loads(Path("/data/options.json").read_text(encoding="utf-8"))
-except (OSError, ValueError):
-    options = {}
-
-if isinstance(options, dict) and isinstance(options.get("dashboard_music_fixture_base"), str):
-    print(options["dashboard_music_fixture_base"].strip())
-PYTHON
-)
-if [ -n "$fixture_base" ]; then
-  export DASHBOARD_MUSIC_FIXTURE_BASE="$fixture_base"
-fi
-
 # The upstream application stores the current stream in memory, so it must run
 # as a single worker to keep push and playback requests consistent.
 # Dual-stack listeners: IPv4 plus IPv6 (issue #120). The IPv6 sockets are

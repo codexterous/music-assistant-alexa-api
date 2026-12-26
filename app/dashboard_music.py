@@ -1,0 +1,331 @@
+"""Prepare the configured Music Assistant group's queue for a native Alexa launch."""
+
+import asyncio
+import json
+import logging
+import os
+import re
+from collections.abc import Mapping
+from pathlib import Path
+from threading import Lock
+from time import monotonic
+from typing import Any
+from urllib.error import URLError
+from urllib.parse import quote, urlsplit, urlunsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
+from uuid import uuid4
+
+import aiohttp
+from dashboard_music_queue import (
+    SEARCH,
+    Playback,
+    Track,
+    error,
+    handle_playback,
+    is_handoff,
+    obj,
+    resolved,
+    user_id,
+)
+from env_secrets import get_env_secret
+from music_assistant_client import MusicAssistantClient
+from music_assistant_client.exceptions import (
+    CannotConnect,
+    ConnectionFailed,
+    InvalidServerVersion,
+)
+from music_assistant_models.errors import MusicAssistantError
+
+logger = logging.getLogger(__name__)
+# Match the session, queue, start item and protocol player from MA's MP3 URL.
+# Single-item and flow playback use these same identifiers in MA 2.11.
+QUEUE_PATH = re.compile(r"/(?:flow|single)/([^/]+)/([^/]+)/([^/]+)/([^/]+[.]mp3)$")
+OPTIONS_PATH = Path("/data/options.json")
+SEARCH_WINDOW = 20
+SNAPSHOT_LIFETIME = 3600
+QUEUE_PAGE_SIZE = 500
+
+# One worker shares snapshots between MA push and Alexa callback threads.
+# Only a launch acquires _launch_lock. Alexa must be able to read the snapshot
+# while the webhook request that triggered it is still in flight.
+_launch_lock = Lock()
+_state_lock = Lock()
+_playback: Playback | None = None
+_search_deadline = 0.0
+_owner = ""
+
+
+class _NoRedirects(HTTPRedirectHandler):
+    """Keep the webhook credential on the configured local Home Assistant host."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Treat a redirect as failure instead of posting to another destination."""
+        return None
+
+
+def _option(name: str) -> str:
+    """Read an optional add-on setting or its standalone environment override."""
+    override = os.environ.get(name.upper(), "")
+    if override:
+        return override.strip()
+    try:
+        options = obj(json.loads(OPTIONS_PATH.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return ""
+    value = options.get(name)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _player() -> str:
+    """Enable native playback only when a player and a local webhook are configured."""
+    if not (
+        _webhook_id()
+        and _option("dashboard_music_handoff_phrase")
+        and _option("dashboard_music_handoff_entity")
+    ):
+        return ""
+    return _option("dashboard_music_player_id")
+
+
+def _webhook_id() -> str:
+    """Accept a capability token safe to put in the fixed local webhook path."""
+    value = _option("dashboard_music_webhook_id")
+    return value if re.fullmatch(r"[A-Za-z0-9_-]{32,128}", value) else ""
+
+
+def enabled() -> bool:
+    """Report whether this deployment is configured to serve the native skill."""
+    return bool(_player())
+
+
+def is_target(player_id: str | None) -> bool:
+    """Select the configured MA player by exact ID."""
+    return bool(player_id) and player_id == _player()
+
+
+def _https(url: object) -> str:
+    """Accept only absolute HTTPS URLs without embedded credentials."""
+    if not isinstance(url, str):
+        return ""
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme != "https"
+        or not parsed.hostname
+        or parsed.username
+        or parsed.password
+    ):
+        return ""
+    return url
+
+
+async def _queue_items(queue_id: str) -> list[dict[str, Any]]:
+    """Read the real queue with the app's existing authenticated MA connection."""
+    server_url = get_env_secret("MA_API_URL")
+    token = get_env_secret("MA_API_TOKEN")
+    if not server_url or not token:
+        raise ValueError("Music Assistant control API access is required.")
+
+    # MA waits up to 10 seconds for /ma/push-url. Leave time for the webhook
+    # and return decisively if a read fails. This connection sends no MA commands.
+    async with asyncio.timeout(5):
+        async with (
+            aiohttp.ClientSession() as session,
+            MusicAssistantClient(server_url, session, token=token) as client,
+        ):
+            queue = await client.send_command("player_queues/get", queue_id=queue_id)
+            current_index = (
+                queue.get("current_index") if isinstance(queue, dict) else None
+            )
+            offset = max(0, current_index - 1) if isinstance(current_index, int) else 0
+            return await client.send_command(
+                "player_queues/items",
+                queue_id=queue_id,
+                limit=QUEUE_PAGE_SIZE,
+                offset=offset,
+            )
+
+
+def _track(
+    raw_item: Mapping[str, object],
+    stream_url: str,
+    stream_path: re.Match[str],
+    image_url: str | None,
+) -> Track | None:
+    """Build a finite MP3 stream from a known item in the same MA session."""
+    item_id = raw_item.get("queue_item_id")
+    duration = raw_item.get("duration")
+    if (
+        not isinstance(item_id, str)
+        or not item_id
+        or not isinstance(duration, (int, float))
+        or not 0 < duration < 86400
+        or raw_item.get("available") is False
+    ):
+        return None
+
+    # Alexa plays items independently. Keep MA's session and protocol IDs
+    # from the pushed URL and address this item through MA's /single route.
+    # Preserve the public proxy prefix, if any, and do not proxy audio here.
+    source = urlsplit(stream_url)
+    session_id, queue_id, _, protocol_player = stream_path.groups()
+    path = (
+        source.path[: stream_path.start()]
+        + f"/single/{session_id}/{queue_id}/{quote(item_id, safe='')}/{protocol_player}"
+    )
+    audio_url = urlunsplit(source._replace(path=path))
+
+    media = obj(raw_item.get("media_item"))
+    title = media.get("name") or raw_item.get("name")
+    artists = media.get("artists")
+    artist_names = (
+        tuple(
+            name
+            for artist in artists
+            if isinstance(name := obj(artist).get("name"), str)
+        )
+        if isinstance(artists, list)
+        else ()
+    )
+    image = obj(raw_item.get("image"))
+    artwork = _https(image_url) or (
+        _https(image.get("path")) if image.get("remotely_accessible") else ""
+    )
+
+    return Track(
+        item_id,
+        str(title or "Unknown track"),
+        audio_url,
+        artwork,
+        round(duration * 1_000),
+        artist_names,
+    )
+
+
+def _snapshot(
+    payload: Mapping[str, object], stream_url: str, image_url: str | None
+) -> Playback:
+    """Anchor the snapshot to the item MA actually asked the group to play."""
+    path = QUEUE_PATH.search(urlsplit(stream_url).path)
+    if not _https(stream_url) or path is None:
+        raise ValueError("Expected a public Music Assistant queue MP3 URL.")
+    _, queue_id, start_item, _ = path.groups()
+    if queue_id != payload.get("playerId"):
+        raise ValueError("The pushed stream belongs to a different queue.")
+
+    tracks = tuple(
+        track
+        for item in asyncio.run(_queue_items(queue_id))
+        if (
+            track := _track(
+                item,
+                stream_url,
+                path,
+                image_url if item.get("queue_item_id") == start_item else None,
+            )
+        )
+        is not None
+    )
+    index = next(
+        (i for i, track in enumerate(tracks) if track.item_id == start_item), None
+    )
+    if index is None:
+        raise ValueError("The requested item is absent or cannot be played as a track.")
+    return Playback(uuid4().hex, tracks, index, monotonic() + SNAPSHOT_LIFETIME)
+
+
+def _dispatch() -> None:
+    """Ask the existing HA automation to launch the opted-in Alexa group."""
+    # The request carries no command or target. The local automation owns
+    # both, so the webhook grants exactly one preconfigured Alexa action.
+    request = Request(
+        f"http://homeassistant:8123/api/webhook/{_webhook_id()}",
+        data=b"{}",
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with build_opener(_NoRedirects()).open(request, timeout=3) as response:
+        if response.status != 200:
+            raise OSError("Home Assistant did not acknowledge the handoff.")
+
+
+def launch(
+    payload: Mapping[str, object], stream_url: str, image_url: str | None
+) -> bool:
+    """Stage playback before Alexa can ask for it and report dispatch to MA."""
+    global _playback, _search_deadline, _owner
+    with _launch_lock:
+        try:
+            playback = _snapshot(payload, stream_url, image_url)
+        except (
+            ValueError,
+            OSError,
+            aiohttp.ClientError,
+            CannotConnect,
+            ConnectionFailed,
+            InvalidServerVersion,
+            MusicAssistantError,
+        ) as exc:
+            logger.warning("Native queue preparation failed (%s)", type(exc).__name__)
+            return False
+
+        with _state_lock:
+            _playback = playback
+            _search_deadline = monotonic() + SEARCH_WINDOW
+            _owner = ""
+        try:
+            _dispatch()
+        except (OSError, URLError) as exc:
+            # An HTTP timeout can arrive after HA sent the command. Clear the
+            # staged queue and fail this start so MA will not send a second,
+            # legacy playback command while the native one is in flight.
+            with _state_lock:
+                _playback = None
+            logger.warning("Native queue launch failed (%s)", type(exc).__name__)
+            return False
+        logger.info("Dispatched native Alexa queue with %d items", len(playback.tracks))
+        return True
+
+
+def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
+    """Resolve the short-lived launch alias and limit callbacks to its account."""
+    global _owner
+    payload = obj(directive.get("payload"))
+    header = obj(directive.get("header"))
+    user = user_id(payload)
+    is_search = (header.get("namespace"), header.get("name")) == (
+        SEARCH,
+        "GetPlayableContent",
+    )
+    with _state_lock:
+        playback = _playback
+        if playback is None or not user or monotonic() >= playback.expires_at:
+            return error("CONTENT_NOT_FOUND", "There is no active dashboard queue.")
+
+        if is_search:
+            phrase = _option("dashboard_music_handoff_phrase")
+            entity = _option("dashboard_music_handoff_entity")
+            if (
+                not phrase
+                or not entity
+                or monotonic() >= _search_deadline
+                or (_owner and _owner != user)
+                or not is_handoff(payload, entity, phrase)
+            ):
+                return error(
+                    "CONTENT_NOT_FOUND", "There is no matching dashboard launch."
+                )
+            # The first signed search for this launch binds its UUID to an
+            # Alexa account. Later searches can retry only from that account.
+            _owner = user
+            logger.info("Alexa resolved the native queue handoff")
+            return resolved(playback, "Dashboard Music")
+
+        if _owner != user:
+            return error("CONTENT_NOT_FOUND", "There is no active dashboard queue.")
+
+    if (
+        header.get("name") == "Initiate"
+        and payload.get("contentId") == playback.content_id
+    ):
+        logger.info("Alexa requested the first native queue item")
+    return handle_playback(directive, playback)

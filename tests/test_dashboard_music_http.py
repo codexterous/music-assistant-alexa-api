@@ -1,59 +1,207 @@
-"""Check that native Music Skill requests follow a separate verified route."""
+"""Verify the real queue handoff through both Flask entry points."""
 
 from collections.abc import Mapping
 
+import dashboard_music
 from dashboard_music_http import _request_verifier
 from flask.testing import FlaskClient
 from pytest import MonkeyPatch
 
+GROUP = "music-assistant-group"
+AUTH = ("test-user", "test-password")
+PUSH_PATH = "/ma/push-url"
+SKILL_PATH = "/ma-alexa-skill/dashboard-music"
+START = (
+    "https://streams.example.test/flow/session/music-assistant-group/item-b/group.mp3"
+)
+ALIAS = "house-queue-handoff"
+ITEMS = [
+    {
+        "queue_item_id": "item-a",
+        "name": "Past track",
+        "duration": 15,
+    },
+    {
+        "queue_item_id": "item-b",
+        "duration": 31,
+        "media_item": {"name": "Selected track", "artists": [{"name": "Artist"}]},
+    },
+    {
+        "queue_item_id": "item-c",
+        "name": "Upcoming track",
+        "duration": 42,
+        "image": {
+            "path": "https://images.example.test/next.png",
+            "remotely_accessible": True,
+        },
+    },
+]
 
-def test_native_endpoint_checks_amazon_signature_before_reading_queue(
+
+def _configure(monkeypatch: MonkeyPatch) -> None:
+    """Enable the test group without connecting to Home Assistant or Amazon."""
+    monkeypatch.setenv("MA_HOSTNAME", "https://streams.example.test")
+    monkeypatch.setenv("DASHBOARD_MUSIC_PLAYER_ID", GROUP)
+    monkeypatch.setenv("DASHBOARD_MUSIC_WEBHOOK_ID", "x" * 48)
+    monkeypatch.setenv("DASHBOARD_MUSIC_HANDOFF_ENTITY", ALIAS)
+    monkeypatch.setenv("DASHBOARD_MUSIC_HANDOFF_PHRASE", "House queue")
+    monkeypatch.setattr(dashboard_music, "_playback", None)
+    monkeypatch.setattr(dashboard_music, "_owner", "")
+    monkeypatch.setattr(dashboard_music, "_search_deadline", 0)
+
+
+def _push(player_id: str = GROUP, launch: bool = True) -> dict[str, object]:
+    """Build a standard MA push for the second item in the current queue."""
+    return {
+        "playerId": player_id,
+        "canSkipSpeech": launch,
+        "streamUrl": START,
+        "imageUrl": "https://images.example.test/current.png",
+    }
+
+
+def _directive(
+    namespace: str, name: str, payload: dict[str, object], user: str = "account-a"
+) -> dict[str, object]:
+    """Build the native envelope with the requesting Alexa account."""
+    return {
+        "header": {"namespace": namespace, "name": name},
+        "payload": {
+            "requestContext": {"user": {"id": user}},
+            **payload,
+        },
+    }
+
+
+def _search() -> dict[str, object]:
+    """Simulate Alexa resolving the catalog launch alias, which contains no tracks."""
+    return _directive(
+        "Alexa.Media.Search",
+        "GetPlayableContent",
+        {"selectionCriteria": {"attributes": [{"entityId": "playlist." + ALIAS}]}},
+    )
+
+
+async def _read_queue(queue_id: str) -> list[dict[str, object]]:
+    """Return the existing group queue at the external MA API boundary."""
+    assert queue_id == GROUP
+    return ITEMS
+
+
+def test_native_handoff_reads_ma_queue_and_answers_alexa(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
     """
-    An unsigned listener cannot use the public route. A verified request gets
-    the native queue contract without app Basic Auth or the custom SDK envelope.
+    A group Play push stages the selected MA track and its real neighbors before
+    calling HA. Signed Search and Initiate hand that item and its art to Alexa.
+    Repeated Next requests stay on the same successor even when Alexa prefetches.
     """
-    monkeypatch.setenv(
-        "DASHBOARD_MUSIC_FIXTURE_BASE", "https://example.test/local/dashboard-music"
-    )
-    body: bytes = (
-        b'{"header":{"namespace":"Alexa.Media.Playback","name":"Initiate"},'
-        b'"payload":{"contentId":"dashboard-music-speaker-check"}}\n'
-    )
-    path: str = "/ma-alexa-skill/dashboard-music"
-    denied = client.post(path, data=body, content_type="application/json")
-    assert denied.status_code == 403
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    searches: list[dict] = []
 
     def verify(headers: Mapping[str, str], raw_body: str, envelope: None) -> None:
-        """Stand in for a successful AWS signature check on the original body."""
-        assert raw_body.encode() == body
+        """Stand in for Amazon at the HTTP verification boundary."""
+        assert raw_body
         assert envelope is None
 
+    def dispatch() -> None:
+        """Exercise an Alexa callback that races the webhook response."""
+        searches.append(client.post(SKILL_PATH, json=_search()).json)
+
+    unsigned = client.post(SKILL_PATH, json=_search())
+    assert unsigned.status_code == 403
+
     monkeypatch.setattr(_request_verifier, "verify", verify)
-    response = client.post(path, data=body, content_type="application/json")
-    assert response.status_code == 200
-    item = response.json["payload"]["playbackMethod"]["firstItem"]
-    assert (
-        item["stream"]["uri"] == "https://example.test/local/dashboard-music/first.mp3"
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    answer = client.post(PUSH_PATH, auth=AUTH, json=_push())
+    assert answer.json == {"status": "ok", "pageLive": True}
+    content_id = searches[0]["payload"]["content"]["id"]
+    assert content_id != ALIAS
+    initiate = _directive("Alexa.Media.Playback", "Initiate", {"contentId": content_id})
+    first = client.post(SKILL_PATH, json=initiate).json["payload"]["playbackMethod"][
+        "firstItem"
+    ]
+    assert first["id"] == "item-b"
+    assert first["durationInMilliseconds"] == 31_000
+    assert first["metadata"]["authors"][0]["name"]["display"] == "Artist"
+    assert first["metadata"]["art"]["sources"][0]["url"].endswith("current.png")
+    assert first["stream"]["uri"] == START.replace("/flow/", "/single/")
+
+    reference = {"contentId": content_id, "id": first["id"]}
+    next_item = _directive(
+        "Alexa.Audio.PlayQueue", "GetNextItem", {"currentItemReference": reference}
     )
+    for _ in range(2):
+        item = client.post(SKILL_PATH, json=next_item).json["payload"]["item"]
+        assert item["id"] == "item-c"
+        assert item["durationInMilliseconds"] == 42_000
+        assert item["metadata"]["art"]["sources"][0]["url"].endswith("next.png")
+        assert item["stream"]["uri"] == START.replace("/flow/", "/single/").replace(
+            "item-b", "item-c"
+        )
+
+    reference["id"] = "item-c"
+    assert client.post(SKILL_PATH, json=next_item).json["payload"] == {
+        "isQueueFinished": True
+    }
+    reference["id"] = "item-b"
+    previous = _directive(
+        "Alexa.Audio.PlayQueue", "GetPreviousItem", {"currentItemReference": reference}
+    )
+    assert (
+        client.post(SKILL_PATH, json=previous).json["payload"]["item"]["id"] == "item-a"
+    )
+
+    other_user = _directive(
+        "Alexa.Media.Playback", "Initiate", {"contentId": content_id}, "account-b"
+    )
+    assert (
+        client.post(SKILL_PATH, json=other_user).json["payload"]["type"]
+        == "CONTENT_NOT_FOUND"
+    )
+
+
+def test_custom_playback_and_group_metadata_do_not_launch(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    An individual Echo push still updates the shared custom skill stream.
+    Whole Home metadata must not overwrite that stream or launch another queue.
+    """
+    _configure(monkeypatch)
+    one_echo = client.post(PUSH_PATH, auth=AUTH, json=_push(player_id="another-echo"))
+    assert one_echo.status_code == 200
+    assert isinstance(one_echo.json["version"], int)
+
+    update = client.post(PUSH_PATH, auth=AUTH, json=_push(launch=False))
+    assert update.json == {"status": "ok", "pageLive": False}
+    assert client.get("/ma/latest-url", auth=AUTH).json["playerId"] == "another-echo"
+    assert dashboard_music._playback is None
+
+
+def test_ambiguous_webhook_failure_discards_the_pending_launch(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    The webhook can time out after HA sends the command. Cancel the staged
+    queue and report failure so MA cannot launch the legacy stream as well.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+
+    def timed_out() -> None:
+        """Model a timeout after Home Assistant may have received the request."""
+        raise TimeoutError
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", timed_out)
+    assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 503
+    assert dashboard_music._playback is None
 
 
 def test_native_endpoint_requires_configuration(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
-    """
-    The fork must preserve a usable custom skill before anyone configures the
-    optional native endpoint. An unconfigured native request stops before auth.
-    """
-    monkeypatch.delenv("DASHBOARD_MUSIC_FIXTURE_BASE", raising=False)
-    response = client.post("/dashboard-music", json={})
-    assert response.status_code == 404
-
-
-def test_bad_fixture_url_keeps_the_development_endpoint_disabled(
-    client: FlaskClient, monkeypatch: MonkeyPatch
-) -> None:
-    """Reject a malformed store configuration without affecting the running app."""
-    monkeypatch.setenv("DASHBOARD_MUSIC_FIXTURE_BASE", "https://[broken")
-    assert client.post("/dashboard-music", json={}).status_code == 404
+    """Keep the optional native endpoint closed before a group is configured."""
+    monkeypatch.setattr(dashboard_music, "_player", lambda: "")
+    assert client.post(SKILL_PATH, json={}).status_code == 404

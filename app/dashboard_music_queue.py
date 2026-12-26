@@ -1,4 +1,4 @@
-"""Serve a fixed two-track Alexa Music queue for the private Whole Home proof."""
+"""Serve Music Assistant tracks through the native Alexa Music queue."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -6,7 +6,6 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 from uuid import uuid4
 
-CONTENT_ID = "dashboard-music-speaker-check"
 SEARCH = "Alexa.Media.Search"
 PLAYBACK = "Alexa.Media.Playback"
 AUDIO_QUEUE = "Alexa.Audio.PlayQueue"
@@ -14,62 +13,70 @@ MEDIA_QUEUE = "Alexa.Media.PlayQueue"
 
 
 @dataclass(frozen=True)
-class DemoTrack:
-    """Describe one finite audio fixture and its matching display metadata."""
+class Track:
+    """Describe one queue item and the HTTPS URLs Alexa uses to present it."""
 
+    item_id: str
     title: str
     audio_url: str
     artwork_url: str
     duration_ms: int
+    artists: tuple[str, ...]
 
-    def queue_item(self, index: int, track_count: int) -> dict[str, object]:
-        """Build the item Alexa buffers and presents in its native player."""
-        # Alexa may cache this descriptor while the previous item plays.
-        expires: datetime = datetime.now(UTC) + timedelta(hours=1)
-        valid_until: str = expires.strftime("%Y-%m-%dT%H:%M:%SZ")
+    def queue_item(self, content_id: str, index: int, count: int) -> dict[str, object]:
+        """Build the item Alexa can buffer before it finishes the prior track."""
+        expires = datetime.now(UTC) + timedelta(hours=1)
+        metadata: dict[str, object] = {
+            "type": "TRACK",
+            "name": _spoken_name(self.title),
+            "authors": [{"name": _spoken_name(artist)} for artist in self.artists],
+        }
+        if self.artwork_url:
+            metadata["art"] = {"sources": [{"url": self.artwork_url}]}
         return {
-            "id": str(index),
+            "id": self.item_id,
             "playbackInfo": {"type": "DEFAULT"},
-            "metadata": {
-                "type": "TRACK",
-                "name": _spoken_name(self.title),
-                "authors": [{"name": _spoken_name("Dashboard Music")}],
-                "art": {
-                    "sources": [
-                        {
-                            "url": self.artwork_url,
-                            "widthPixels": 512,
-                            "heightPixels": 512,
-                        }
-                    ]
-                },
-            },
+            "metadata": metadata,
             "durationInMilliseconds": self.duration_ms,
             "controls": [
-                {"type": "COMMAND", "name": "NEXT", "enabled": index + 1 < track_count},
+                {"type": "COMMAND", "name": "NEXT", "enabled": index + 1 < count},
                 {"type": "COMMAND", "name": "PREVIOUS", "enabled": index > 0},
             ],
             "stream": {
-                "id": f"{CONTENT_ID}-{index}",
+                "id": f"{content_id}-{self.item_id}",
                 "uri": self.audio_url,
                 "offsetInMilliseconds": 0,
-                "validUntil": valid_until,
+                "validUntil": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
         }
 
 
-def _object(value: object) -> Mapping[str, object]:
+@dataclass(frozen=True)
+class Playback:
+    """Keep the item order and start position stable for Alexa's callbacks."""
+
+    content_id: str
+    tracks: tuple[Track, ...]
+    start_index: int
+    expires_at: float
+
+    def item(self, index: int) -> dict[str, object]:
+        """Describe a track at its position in this playback snapshot."""
+        return self.tracks[index].queue_item(self.content_id, index, len(self.tracks))
+
+
+def obj(value: object) -> Mapping[str, object]:
     """Narrow an optional nested JSON field to an object."""
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
 
 
 def _spoken_name(text: str) -> dict[str, object]:
-    """Provide the separate spoken and display strings Alexa expects."""
+    """Supply both the spoken and display forms Alexa expects."""
     return {"speech": {"type": "PLAIN_TEXT", "text": text}, "display": text}
 
 
 def _event(namespace: str, name: str, payload: dict[str, object]) -> dict[str, Any]:
-    """Create the Music Skill event envelope with a unique response message ID."""
+    """Wrap the native Music Skill event with a unique response message ID."""
     return {
         "header": {
             "namespace": namespace,
@@ -81,63 +88,76 @@ def _event(namespace: str, name: str, payload: dict[str, object]) -> dict[str, A
     }
 
 
-def _error(error_type: str, message: str) -> dict[str, Any]:
-    """Report a failed media operation using the native skill error contract."""
+def error(error_type: str, message: str) -> dict[str, Any]:
+    """Report a failed media operation in the native skill format."""
     return _event(
         "Alexa.Media", "ErrorResponse", {"type": error_type, "message": message}
     )
 
 
-def handle_directive(
-    directive: Mapping[str, object],
-    tracks: tuple[DemoTrack, DemoTrack],
-) -> dict[str, Any]:
-    """Resolve the test phrase or answer a queue callback from the trusted host."""
-    header: Mapping[str, object] = _object(directive.get("header"))
-    namespace: object = header.get("namespace")
-    name: object = header.get("name")
-    payload: Mapping[str, object] = _object(directive.get("payload"))
+def user_id(payload: Mapping[str, object]) -> str:
+    """Get the Alexa account identifier signed into a native Music request."""
+    user = obj(obj(payload.get("requestContext")).get("user")).get("id")
+    return user if isinstance(user, str) else ""
 
-    if (namespace, name) == (SEARCH, "GetPlayableContent"):
-        selection: Mapping[str, object] = _object(payload.get("selectionCriteria"))
-        attributes: object = selection.get("attributes")
-        if isinstance(attributes, list) and any(
-            str(_object(attribute).get("value", "")).strip().casefold()
-            == "speaker check"
-            for attribute in attributes
-        ):
-            return _event(
-                SEARCH,
-                "GetPlayableContent.Response",
-                {
-                    "content": {
-                        "id": CONTENT_ID,
-                        "metadata": {
-                            "type": "PLAYLIST",
-                            "name": _spoken_name("Speaker check"),
-                        },
-                    },
+
+def is_handoff(payload: Mapping[str, object], entity_id: str, phrase: str) -> bool:
+    """Match the catalog's launch alias in Alexa's resolved search attributes."""
+    selection = obj(payload.get("selectionCriteria"))
+    attributes = selection.get("attributes")
+    if not isinstance(attributes, list):
+        return False
+    for raw_attribute in attributes:
+        attribute = obj(raw_attribute)
+        # Catalog search includes scoped entity IDs, e.g. playlist.my-handoff.
+        resolved_id = attribute.get("entityId")
+        if resolved_id in (entity_id, f"playlist.{entity_id}"):
+            return True
+        value = attribute.get("value")
+        if isinstance(value, str) and value.strip().casefold() == phrase.casefold():
+            return True
+    return False
+
+
+def resolved(playback: Playback, name: str) -> dict[str, Any]:
+    """Replace the launch alias with the specific Music Assistant snapshot ID."""
+    return _event(
+        SEARCH,
+        "GetPlayableContent.Response",
+        {
+            "content": {
+                "id": playback.content_id,
+                "metadata": {
+                    "type": "PLAYLIST",
+                    "name": _spoken_name(name),
                 },
-            )
-        return _error(
-            "CONTENT_NOT_FOUND", "Dashboard Music only serves the speaker check."
-        )
+            }
+        },
+    )
+
+
+def handle_playback(
+    directive: Mapping[str, object], playback: Playback
+) -> dict[str, Any]:
+    """Answer transport requests by reference without advancing Music Assistant."""
+    header = obj(directive.get("header"))
+    namespace = header.get("namespace")
+    name = header.get("name")
+    payload = obj(directive.get("payload"))
 
     if (namespace, name) == (PLAYBACK, "Initiate"):
-        if payload.get("contentId") != CONTENT_ID:
-            return _error(
-                "CONTENT_NOT_FOUND", "The requested test queue does not exist."
-            )
+        if payload.get("contentId") != playback.content_id:
+            return error("CONTENT_NOT_FOUND", "The requested queue expired.")
         return _event(
             PLAYBACK,
             "Initiate.Response",
             {
                 "playbackMethod": {
                     "type": "ALEXA_AUDIO_PLAYER_QUEUE",
-                    "id": str(uuid4()),
+                    "id": playback.content_id,
                     "controls": [],
-                    "firstItem": tracks[0].queue_item(0, len(tracks)),
-                },
+                    "firstItem": playback.item(playback.start_index),
+                }
             },
         )
 
@@ -146,59 +166,50 @@ def handle_directive(
         (AUDIO_QUEUE, "GetPreviousItem"),
         (MEDIA_QUEUE, "GetView"),
     ):
-        return _error(
+        return error(
             "INVALID_DIRECTIVE", "Dashboard Music does not handle this directive."
         )
 
-    # Transport requests carry the item reference directly. The queue screen's
-    # GetView request wraps the same fields in a namespaced value object.
-    reference: Mapping[str, object] = _object(payload.get("currentItemReference"))
+    # GetView wraps the same track reference the Audio.PlayQueue requests send
+    # directly. Both carry the original content ID and the item Alexa is on.
+    reference = obj(payload.get("currentItemReference"))
     if namespace == MEDIA_QUEUE:
-        reference = _object(reference.get("value"))
-    item_id: object = reference.get("id")
-    if reference.get("contentId") != CONTENT_ID or item_id not in ("0", "1"):
-        return _error(
-            "ITEM_NOT_FOUND", "The current track is outside the speaker check."
-        )
-    index: int = 0 if item_id == "0" else 1
+        reference = obj(reference.get("value"))
+    if reference.get("contentId") != playback.content_id:
+        return error("ITEM_NOT_FOUND", "The current track is outside this queue.")
+    item_id = reference.get("id")
+    index = next(
+        (i for i, track in enumerate(playback.tracks) if track.item_id == item_id), None
+    )
+    if index is None:
+        return error("ITEM_NOT_FOUND", "The current track is outside this queue.")
 
-    # Alexa can fetch Next while the current track plays. Derive the answer from
-    # its reference so retries and speculative requests never advance shared state.
+    # GetNextItem is also a prefetch request. Derive its result from the
+    # reference so two requests for the same track return the same neighbor.
     if name == "GetNextItem":
-        next_index: int = index + 1
-        if next_index == len(tracks):
+        next_index = index + 1
+        if next_index == len(playback.tracks):
             return _event(
                 AUDIO_QUEUE, "GetNextItem.Response", {"isQueueFinished": True}
             )
         return _event(
             AUDIO_QUEUE,
             "GetNextItem.Response",
-            {
-                "isQueueFinished": False,
-                "item": tracks[next_index].queue_item(next_index, len(tracks)),
-            },
+            {"isQueueFinished": False, "item": playback.item(next_index)},
         )
 
     if name == "GetPreviousItem":
         if index == 0:
-            return _error(
-                "ITEM_NOT_FOUND", "This is the first track in the speaker check."
-            )
+            return error("ITEM_NOT_FOUND", "This is the first track in the queue.")
         return _event(
-            AUDIO_QUEUE,
-            "GetPreviousItem.Response",
-            {
-                "item": tracks[0].queue_item(0, len(tracks)),
-            },
+            AUDIO_QUEUE, "GetPreviousItem.Response", {"item": playback.item(index - 1)}
         )
 
+    # The Alexa app only needs a small window around the playing item.
+    first = index
+    last = min(index + 11, len(playback.tracks))
     return _event(
         AUDIO_QUEUE,
         "GetView.Response",
-        {
-            "queueControls": [],
-            "items": [
-                track.queue_item(i, len(tracks)) for i, track in enumerate(tracks)
-            ],
-        },
+        {"queueControls": [], "items": [playback.item(i) for i in range(first, last)]},
     )
