@@ -303,6 +303,7 @@ def _track(
     stream_url: str,
     stream_path: re.Match[str],
     image_url: str | None,
+    pushed_title: object = None,
 ) -> Track | None:
     """Build a finite MP3 stream from a known item in the same MA session."""
     item_id = raw_item.get("queue_item_id")
@@ -320,7 +321,15 @@ def _track(
     # from the pushed URL and address this item through MA's /single route.
     audio_url = _item_url(item_id, stream_url, stream_path)
     media = obj(raw_item.get("media_item"))
-    title = media.get("name") or raw_item.get("name")
+    # The current item's push carries the same title MA publishes to HA.
+    # For upcoming items, MA's PlayerMedia adds the version to the base
+    # library title. Keep that qualifier when we supply the metadata ourselves.
+    title = media.get("name")
+    version = media.get("version")
+    if isinstance(pushed_title, str) and pushed_title:
+        title = pushed_title
+    elif isinstance(title, str) and title and isinstance(version, str) and version:
+        title = f"{title} ({version})"
     artists = media.get("artists")
     artist_names = (
         tuple(
@@ -338,7 +347,7 @@ def _track(
 
     return Track(
         item_id,
-        str(title or "Unknown track"),
+        str(title or raw_item.get("name") or "Unknown track"),
         audio_url,
         artwork,
         round(duration * 1_000),
@@ -366,6 +375,9 @@ def _snapshot(
                 stream_url,
                 path,
                 image_url if item.get("queue_item_id") == start_item else None,
+                payload.get("title")
+                if item.get("queue_item_id") == start_item
+                else None,
             )
         )
         is not None

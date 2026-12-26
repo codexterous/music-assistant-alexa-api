@@ -28,12 +28,17 @@ ITEMS = [
     {
         "queue_item_id": "item-b",
         "duration": 31,
-        "media_item": {"name": "Selected track", "artists": [{"name": "Artist"}]},
+        "media_item": {
+            "name": "Selected track",
+            "version": "Extended Mix",
+            "artists": [{"name": "Artist"}],
+        },
     },
     {
         "queue_item_id": "item-c",
         "name": "Upcoming track",
         "duration": 42,
+        "media_item": {"name": "Upcoming track", "version": "Acoustic"},
         "image": {
             "path": "https://images.example.test/next.png",
             "remotely_accessible": True,
@@ -153,6 +158,7 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
     assert first["rules"]["feedbackEnabled"] is False
     assert first["id"] == "item-b"
     assert first["durationInMilliseconds"] == 31_000
+    assert first["metadata"]["name"]["display"] == "Selected track (Extended Mix)"
     assert first["metadata"]["authors"][0]["name"]["display"] == "Artist"
     assert first["metadata"]["art"]["sources"][0]["url"].endswith("current.png")
     assert first["stream"]["uri"] == START.replace("/flow/", "/single/")
@@ -165,6 +171,7 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
         item = client.post(SKILL_PATH, json=next_item).json["payload"]["item"]
         assert item["id"] == "item-c"
         assert item["durationInMilliseconds"] == 42_000
+        assert item["metadata"]["name"]["display"] == "Upcoming track (Acoustic)"
         assert item["metadata"]["art"]["sources"][0]["url"].endswith("next.png")
         assert item["stream"]["uri"] == START.replace("/flow/", "/single/").replace(
             "item-b", "item-c"
@@ -465,7 +472,7 @@ def test_group_playback_report_tracks_a_voice_stop(
         seen = datetime.now().timestamp()
         report = {
             "state": "paused",
-            "title": "Selected track",
+            "title": "Selected track (Extended Mix)",
             "artist": "Artist",
             "playlist": "House queue",
             "position": 7.25,
