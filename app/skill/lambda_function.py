@@ -563,14 +563,35 @@ class NextOrPreviousIntentHandler(AbstractRequestHandler):
             ).set_should_end_session(True)
             return handler_input.response_builder.response
 
+        # MA hands a replacement stream to the current APL screen when its
+        # heartbeat is fresh. Keep that screen available to receive the stream.
+        # Capture this before calling MA, because the call can outlast a heartbeat.
+        keep_screen_open = (
+            _supports_apl(handler_input)
+            and util.apl_enabled()
+            and shared_store.page_live(player_id)
+        )
         if not ma_control.send_player_command(player_id, command):
             handler_input.response_builder.speak(
                 _(data.MA_COMMAND_FAILED_MSG)
             ).set_should_end_session(True)
             return handler_input.response_builder.response
 
-        handler_input.response_builder.set_should_end_session(True)
-        return handler_input.response_builder.response
+        response = handler_input.response_builder
+        if not keep_screen_open:
+            return response.set_should_end_session(True).response
+
+        # Alexa can start a new session for a voice skip and dismiss the old
+        # player. Render the latest stream in that session. If MA delivers the
+        # replacement later, the new screen's heartbeat will apply it as usual.
+        session = getattr(handler_input.request_envelope, "session", None)
+        store = shared_store.store_for(player_id)
+        if getattr(session, "new", False) and store and store.get("streamUrl"):
+            return _apply_live_actions(handler_input, player_id, ["stream"], store)
+
+        # Existing screens can keep refreshing without Alexa opening the mic.
+        util.schedule_apl_refresh(response)
+        return response.set_should_end_session(None).response
 
 
 class CancelOrStopIntentHandler(AbstractRequestHandler):

@@ -42,6 +42,12 @@ def pushed_image(payload, raw_url, base):
     return rewrite_url(image_url, image_base)
 
 
+def _milliseconds(payload, name):
+    """Music Assistant sends integer milliseconds. Zero means unknown duration."""
+    value = payload.get(name)
+    return value if type(value) is int and value >= 0 else 0
+
+
 def push_url():
     payload = request.get_json(silent=True)
     error = stream_error(payload)
@@ -71,6 +77,13 @@ def push_url():
             # host placeholder in the diagnostics bundle.
             "push_base": request.host_url.rstrip("/"),
             "playerId": player_id,
+            # An MP3 flow can span a playlist and has no per-track duration
+            # of its own. Preserve the timing MA supplies for the current item.
+            "queueItemId": payload.get("queueItemId")
+            if isinstance(payload.get("queueItemId"), str)
+            else "",
+            "durationMs": _milliseconds(payload, "durationMs"),
+            "elapsedMs": _milliseconds(payload, "elapsedMs"),
             "canSkipSpeech": bool(payload.get("canSkipSpeech")),
         }
     )

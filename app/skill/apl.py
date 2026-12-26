@@ -76,6 +76,7 @@ def _update_main_template(apl_document, metadata, audio_src):
                 "headerSubtitle": metadata.get("headerSubtitle", ""),
                 "primaryText": metadata.get("primaryText", ""),
                 "secondaryText": metadata.get("secondaryText", ""),
+                "trackTiming": metadata.get("trackTiming") or {},
                 "audioNextSource": _voice_next_url(audio_src),
             }
         )

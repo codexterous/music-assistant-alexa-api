@@ -204,6 +204,12 @@
           "default": "determinate"
         },
         {
+          "name": "trackTiming",
+          "type": "any",
+          "description": "The current Music Assistant queue item and its timing in milliseconds.",
+          "default": {}
+        },
+        {
           "name": "audioNextSource",
           "type": "string",
           "description": "Dummy second source: moving to it means 'next'."
@@ -243,22 +249,17 @@
             {
               "name": "trackOffset",
               "type": "number",
-              "value": 0
+              "value": "${0 - (trackTiming.elapsedMs || 0)}"
             },
             {
-              "name": "trackTotal",
-              "type": "number",
-              "value": 0
+              "name": "currentTrackTiming",
+              "type": "any",
+              "value": "${trackTiming}"
             },
             {
-              "name": "pendingElapsed",
-              "type": "number",
-              "value": 0
-            },
-            {
-              "name": "needsResync",
-              "type": "boolean",
-              "value": false
+              "name": "trackItemId",
+              "type": "string",
+              "value": "${trackTiming.itemId || ''}"
             },
             {
               "name": "videoPlaying",
@@ -619,18 +620,19 @@
                           "value": "${event.currentTime}"
                         },
                         {
+                          "description": "Rebase the stream clock once when a new queue item starts.",
                           "type": "Sequential",
-                          "when": "${needsResync}",
+                          "when": "${(currentTrackTiming.itemId || '') != trackItemId}",
                           "commands": [
                             {
                               "type": "SetValue",
                               "property": "trackOffset",
-                              "value": "${event.currentTime - pendingElapsed}"
+                              "value": "${event.currentTime - (currentTrackTiming.elapsedMs || 0)}"
                             },
                             {
                               "type": "SetValue",
-                              "property": "needsResync",
-                              "value": false
+                              "property": "trackItemId",
+                              "value": "${currentTrackTiming.itemId || ''}"
                             }
                           ]
                         },
@@ -734,23 +736,6 @@
                           "property": "checked",
                           "value": false
                         }
-                      ],
-                      "bind": [
-                        {
-                          "name": "trackOffset",
-                          "type": "number",
-                          "value": 0
-                        },
-                        {
-                          "name": "pendingElapsed",
-                          "type": "number",
-                          "value": 0
-                        },
-                        {
-                          "name": "needsResync",
-                          "type": "boolean",
-                          "value": false
-                        }
                       ]
                     },
                     {
@@ -772,7 +757,7 @@
                                 "type": "AlexaSlider",
                                 "id": "slider",
                                 "progressValue": "${videoProgressValue > trackOffset ? videoProgressValue - trackOffset : 0}",
-                                "totalValue": "${trackTotal}",
+                                "totalValue": "${(currentTrackTiming.durationMs || 0)}",
                                 "positionPropertyName": "sliderThumbPosition",
                                 "metadataDisplayed": true,
                                 "metadataPosition": "above_right",
@@ -1021,7 +1006,7 @@
                       "type": "SetValue",
                       "componentId": "AudioPlayerRoot",
                       "property": "seekTarget",
-                      "value": "${Math.max(0, Math.min(trackTotal - 2000, (seekTarget >= 0 ? seekTarget : (videoProgressValue > trackOffset ? videoProgressValue - trackOffset : 0)) -10000))}"
+                      "value": "${Math.max(0, Math.min((currentTrackTiming.durationMs || 0) - 2000, (seekTarget >= 0 ? seekTarget : (videoProgressValue > trackOffset ? videoProgressValue - trackOffset : 0)) -10000))}"
                     },
                     {
                       "type": "SetValue",
@@ -1064,7 +1049,7 @@
                       "type": "SetValue",
                       "componentId": "AudioPlayerRoot",
                       "property": "seekTarget",
-                      "value": "${Math.max(0, Math.min(trackTotal - 2000, (seekTarget >= 0 ? seekTarget : (videoProgressValue > trackOffset ? videoProgressValue - trackOffset : 0)) +10000))}"
+                      "value": "${Math.max(0, Math.min((currentTrackTiming.durationMs || 0) - 2000, (seekTarget >= 0 ? seekTarget : (videoProgressValue > trackOffset ? videoProgressValue - trackOffset : 0)) +10000))}"
                     },
                     {
                       "type": "SetValue",

@@ -312,7 +312,10 @@ def _build_audio_metadata():
         return None
 
     try:
-        return AudioItemMetadata(title=title, subtitle=subtitle, art=art)
+        # Alexa's native player expects a background image alongside the cover.
+        return AudioItemMetadata(
+            title=title, subtitle=subtitle, art=art, background_image=art
+        )
     except Exception:
         logging.exception("Failed to build audio metadata")
         return None
@@ -374,14 +377,17 @@ def pause(text, response_builder, supports_apl=False, session_new=False):
                     add_apl(response_builder, start_paused=True)
                 except Exception:
                     logging.exception("Failed to re-render APL on session new")
-                response_builder.set_should_end_session(False)
             else:
                 cmd = ControlMediaCommand(
                     command=MediaCommandType.pause, component_id="videoPlayer"
                 )
                 response_builder.add_directive(
                     ExecuteCommandsDirective(commands=[cmd], token="playbackToken")
-                ).set_should_end_session(False)
+                )
+
+            # The paused player still has a screen and touch controls. Leaving
+            # the flag unset avoids asking Alexa to listen during the pause.
+            response_builder.set_should_end_session(None)
         except Exception:
             logging.exception("Failed to add APL pause command; falling back to Stop")
             response_builder.add_directive(StopDirective())
@@ -417,8 +423,18 @@ def update_apl_metadata(response_builder):
         cover_image = info.get("coverImageSource", "")
         background_image = info.get("backgroundImageSource", "")
 
-        # Build SetValue commands to update individual components
+        # Refresh duration without replacing the screen or interrupting the stream.
         commands = []
+        track_timing = info.get("trackTiming")
+        if track_timing:
+            commands.append(
+                {
+                    "type": "SetValue",
+                    "componentId": "AudioPlayerRoot",
+                    "property": "currentTrackTiming",
+                    "value": track_timing,
+                }
+            )
 
         # Update primary text (song title)
         if info.get("primaryText"):

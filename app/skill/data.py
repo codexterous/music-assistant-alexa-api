@@ -54,6 +54,11 @@ def _metadata(payload):
         "headerSubtitle": "",
         "primaryText": payload.get("title") or "",
         "secondaryText": secondary,
+        "trackTiming": {
+            "itemId": payload.get("queueItemId") or "",
+            "durationMs": payload.get("durationMs", 0),
+            "elapsedMs": payload.get("elapsedMs", 0),
+        },
     }
 
 
