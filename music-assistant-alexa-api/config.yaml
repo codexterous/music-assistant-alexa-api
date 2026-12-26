@@ -1,0 +1,43 @@
+# https://developers.home-assistant.io/docs/add-ons/configuration#add-on-config
+name: Music Assistant Alexa API pilot
+version: "2026.12.2.6"
+slug: ma_alexa_api_pilot
+description: Music Assistant Alexa API pilot
+url: "https://github.com/codexterous/music-assistant-alexa-api/tree/dashboard-music-addon/music-assistant-alexa-api"
+arch:
+  - aarch64
+  - amd64
+init: false
+# Migration-only compatibility: edit application settings in ingress Setup.
+# Preserve legacy values through the first migration release.
+options:
+  ma_hostname: ""
+  skill_hostname: ""
+  api_username: "ma-local-alexa-api"
+  locale: "en-US"
+  skip_url_validation: false
+  ma_api_url: ""
+  enable_apl: false
+  dashboard_music_fixture_base: ""
+schema:
+  ma_hostname: "str"
+  skill_hostname: "str?"
+  api_username: "str"
+  api_password: "password?"
+  locale: "str"
+  skip_url_validation: "bool"
+  ma_api_url: "str?"
+  ma_api_token: "password?"
+  enable_apl: "bool"
+  dashboard_music_fixture_base: "str?"
+  lwa_client_id: "str?"
+  lwa_client_secret: "password?"
+  skill_certificate_type: "list(Trusted|Wildcard|SelfSigned)?"
+ingress: true
+ingress_entry: status
+panel_icon: mdi:music
+homeassistant: 2025.12.5
+ports:
+  5000/tcp: 5000
+ports_description:
+  5000/tcp: "The API port"

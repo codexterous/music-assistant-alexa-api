@@ -1,0 +1,278 @@
+{% extends 'base.html' %}
+{% block title %}Service overview{% endblock %}
+{% block heading %}Service overview{% endblock %}
+{% block description %}Your Alexa integration at a glance.{% endblock %}
+{% block page_actions %}{% include '_refresh_button.html' %}{% endblock %}
+{% block content %}
+{{ banner_html | safe }}
+<div class="ma-grid">
+    <section class="ma-panel" aria-labelledby="connectivity-heading">
+        <div class="ma-panelhead"><h2 id="connectivity-heading">Connectivity</h2></div>
+        <div id="urls-row">{{ urls_html | safe }}</div>
+        <div id="echo-playback-row">{{ echo_playback_html | safe }}</div>
+        <details class="ma-detail">
+            <summary>Connection diagnostics</summary>
+            <pre class="ma-code" id="conn-diag">{{ conn_diag }}</pre>
+        </details>
+        <div class="ma-detail" style="margin-top:12px">
+            <summary>Test public path (external)</summary>
+            <p class="ma-muted ma-small">This uses <a href="https://check-host.net" target="_blank" rel="noopener">check-host.net</a> to verify the three core endpoints from multiple global vantage points. It runs outside your LAN, so it tests the true public path that an Echo would use.</p>
+            <button class="ma-button" type="button" id="run-external-check">Run external check</button>
+            <div id="external-check-results" style="margin-top:8px"></div>
+        </div>
+    </section>
+    <section class="ma-panel" aria-labelledby="skill-heading">
+        <div class="ma-panelhead"><h2 id="skill-heading">Alexa skill</h2></div>
+        <div id="skill-row">{{ skill_html | safe }}</div>
+        <div id="skill-ask-row">{{ skill_ask_html | safe }}</div>
+        <a class="ma-link" href="/setup">Manage skill <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></a>
+    </section>
+</div>
+<div class="ma-grid">
+    <section class="ma-panel" aria-labelledby="playback-heading">
+        <div class="ma-panelhead"><h2 id="playback-heading">Playback</h2></div>
+        <div id="api-row">{{ ma_api_html | safe }}</div>
+        <div id="alexa-row">{{ alexa_api_html | safe }}</div>
+    </section>
+    <section class="ma-panel" aria-labelledby="display-heading">
+        <div class="ma-panelhead">
+            <h2 id="display-heading">Echo Show display</h2>
+            <span class="ma-state {{ 'ma-ok' if apl_enabled else 'ma-warning' }}"><span class="ma-dot" aria-hidden="true"></span>{{ 'Enabled' if apl_enabled else 'Disabled' }}</span>
+        </div>
+        <p class="ma-muted">{{ 'Artwork and playback controls are enabled.' if apl_enabled else 'Artwork and playback controls are disabled for this add-on.' }}</p>
+        <div class="ma-note">Track metadata received from Music Assistant is shown in Metadata diagnostics.</div>
+        <details class="ma-detail">
+            <summary>Metadata diagnostics</summary>
+            <div id="metadata-row">{{ metadata_html | safe }}</div>
+        </details>
+    </section>
+</div>
+<section class="ma-panel" aria-labelledby="verify-heading">
+    <div class="ma-panelhead">
+        <h2 id="verify-heading">Music Assistant channel</h2>
+        <button class="ma-button" type="button" id="run-checks">Run checks</button>
+    </div>
+    <p class="ma-muted">Checks the whole channel: the Alexa provider in Music Assistant, its pushes, playback state, recent invocations, the invocation name Music Assistant’s commands address, the Amazon link and the public routes. Read-only: nothing is changed and no playback is started.</p>
+    <div id="verify-results"><p class="ma-muted">No checks have been run yet.</p></div>
+</section>
+<section class="ma-panel" aria-labelledby="activity-heading">
+    <div class="ma-panelhead">
+        <h2 id="activity-heading">Recent activity</h2>
+        <a class="ma-link" href="/invocations">View activity <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="5" y1="12" x2="19" y2="12"/><polyline points="12 5 19 12 12 19"/></svg></a>
+    </div>
+    <div id="invocations-row">{{ activity_html | safe }}</div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+// Only rewrite a fragment when its markup actually changed, so live
+// elements (like the test-tone player) are not reset by every poll.
+function setFragment(id, html){
+    var el = document.getElementById(id);
+    if(el && html != null && el.innerHTML !== html){ el.innerHTML = html; }
+}
+
+(function pollUrls(){
+    fetch('/status/urls').then(r=>r.json()).then(j=>{
+        setFragment('urls-row', j.urls_html);
+        var diag = document.getElementById('conn-diag');
+        if(diag && j.conn_diag_html != null && diag.textContent !== j.conn_diag_html){
+            diag.textContent = j.conn_diag_html;
+        }
+        var banner = document.getElementById('status-banner');
+        // Rebuild whenever kind, title OR description changes (stale counts otherwise).
+        var summaryKey = (j.summary_kind || '') + ':' + (j.summary_title || '') + ':' + (j.summary_description || '');
+        if(banner && j.summary_title && banner.dataset.summary !== summaryKey){
+            banner.dataset.summary = summaryKey;
+            banner.dataset.kind = j.summary_kind;
+            banner.innerHTML = '<span class="ma-icon">' + j.summary_icon + '</span>'
+                + '<div><strong>' + j.summary_title + '</strong><p>' + j.summary_description + '</p></div>';
+        }
+        setTimeout(pollUrls, j.checking ? 2000 : 15000);
+    }).catch(()=>setTimeout(pollUrls, 10000));
+})();
+// Fetch MA and Alexa checks independently so each row updates when ready
+(function pollMa(){
+    fetch('/status/ma').then(r=>r.json()).then(j=>{
+        setFragment('api-row', j.ma_api_html);
+        setTimeout(pollMa, 3000);
+    }).catch(()=>{ setTimeout(pollMa, 5000); });
+})();
+
+(function pollAlexa(){
+    fetch('/status/alexa').then(r=>r.json()).then(j=>{
+        setFragment('alexa-row', j.alexa_api_html);
+        setTimeout(pollAlexa, 3000);
+    }).catch(()=>{ setTimeout(pollAlexa, 5000); });
+})();
+
+(function pollMetadata(){
+    fetch('/status/metadata').then(r=>r.json()).then(j=>{
+        setFragment('metadata-row', j.metadata_html);
+        setTimeout(pollMetadata, 3000);
+    }).catch(()=>{ setTimeout(pollMetadata, 5000); });
+})();
+
+(function pollAsk(){
+    fetch('/status/ask').then(r=>r.json()).then(j=>{
+        setFragment('skill-ask-row', j.skill_ask_html);
+        // Ask checks are slower; poll less frequently
+        setTimeout(pollAsk, 5000);
+    }).catch(()=>{ setTimeout(pollAsk, 10000); });
+})();
+
+// Poll the activity timeline so new invocations show up live
+(function pollInvocations(){
+    fetch('/status/invocations').then(r=>r.json()).then(j=>{
+        setFragment('invocations-row', j.invocations_html);
+        setFragment('echo-playback-row', j.echo_playback_html);
+        setTimeout(pollInvocations, 3000);
+    }).catch(()=>{ setTimeout(pollInvocations, 5000); });
+})();
+
+// Run the read-only Music Assistant channel checks on demand
+(function(){
+    var button = document.getElementById('run-checks');
+    var results = document.getElementById('verify-results');
+    if(!button || !results){ return; }
+    button.addEventListener('click', function(){
+        button.disabled = true;
+        results.innerHTML = '<p class="ma-muted">Running checks\u2026</p>';
+        fetch('/status/verify').then(r=>r.json()).then(j=>{
+            results.innerHTML = j.checks_html || '';
+            button.disabled = false;
+        }).catch(()=>{
+            results.innerHTML = '<p class="ma-small ma-error">Checks could not be run.</p>';
+            button.disabled = false;
+        });
+    });
+})();
+
+    // External check-host.net public path verification
+    (function(){
+        var button = document.getElementById('run-external-check');
+        var results = document.getElementById('external-check-results');
+        if(!button || !results){ return; }
+        button.addEventListener('click', function(){
+            button.disabled = true;
+            results.innerHTML = '<p class="ma-muted">Starting external checks via check-host.net\u2026</p>';
+            fetch('/status/check-host/start', {method: 'POST'})
+                .then(r => r.json())
+                .then(start => {
+                    if (!start.results || start.results.length === 0) {
+                        results.innerHTML = '<p class="ma-small ma-error">No results returned from check-host.net.</p>';
+                        button.disabled = false;
+                        return;
+                    }
+                    if (start.success_count === 0) {
+                        // All failed - show detailed errors
+                        var errorHtml = '<p class="ma-small ma-error">Could not start external checks:</p><ul>';
+                        start.results.forEach(function(r) {
+                            if (r.error) {
+                                errorHtml += '<li>' + r.endpoint + ': ' + r.detail + '</li>';
+                            }
+                        });
+                        errorHtml += '</ul>';
+                        results.innerHTML = errorHtml;
+                        button.disabled = false;
+                        return;
+                    }
+                    // Extract request_ids for polling
+                    var requestIds = start.results.map(function(r) { return r.request_id; });
+                    results.innerHTML = '<p class="ma-muted">Checks started (' + start.success_count + '/' + start.total + '). Polling for results\u2026</p>';
+                    pollExternalResults(requestIds, 0);
+                })
+                .catch(() => {
+                    results.innerHTML = '<p class="ma-small ma-error">Could not start external checks.</p>';
+                    button.disabled = false;
+                });
+        });
+
+        function pollExternalResults(requestIds, attempt) {
+            var pending = requestIds.filter(Boolean);
+            if (pending.length === 0) {
+                results.innerHTML = '<p class="ma-small ma-error">No valid request IDs.</p>';
+                button.disabled = false;
+                return;
+            }
+            var completed = 0;
+            var allResults = [];
+            pending.forEach(function(rid) {
+                fetch('/status/check-host/result/' + rid)
+                    .then(r => r.json())
+                    .then(data => {
+                        completed++;
+                        allResults.push(data);
+                        if (completed === pending.length) {
+                            renderExternalResults(allResults);
+                        }
+                    })
+                    .catch(function() {
+                        completed++;
+                        if (completed === pending.length) {
+                            renderExternalResults(allResults);
+                        }
+                    });
+            });
+            // Schedule next poll if not all complete yet
+            if (completed < pending.length && attempt < 30) {
+                setTimeout(function() { pollExternalResults(requestIds, attempt + 1); }, 2000);
+            } else if (completed < pending.length) {
+                // Timeout - render what we have
+                renderExternalResults(allResults);
+            }
+        }
+
+        function renderExternalResults(allResults) {
+            var endpointNames = ["Skill endpoint", "Stream host", "Public audio delivery"];
+            var allPassed = true;
+            var html = '<table class="ma-table"><thead><tr><th>Endpoint</th><th>Passed</th><th>Failed</th><th>HTTP</th><th>Latency (ms)</th></tr></thead><tbody>';
+
+            allResults.forEach(function(data, idx) {
+                var parsed = data.parsed || [];
+                var name = endpointNames[idx];
+
+                if (parsed.length === 0) {
+                    html += '<tr><td colspan="5" class="ma-muted">' + name + ': no results yet</td></tr>';
+                    allPassed = false;
+                    return;
+                }
+
+                // Aggregate results
+                var total = parsed.length;
+                var passed = parsed.filter(function(p) { return p.status === 1; }).length;
+                var failed = total - passed;
+                var codes = [...new Set(parsed.map(function(p) { return p.code; }))].join(', ');
+                var times = parsed.map(function(p) { return Math.round(p.time * 1000); });
+                var minTime = Math.min.apply(null, times);
+                var maxTime = Math.max.apply(null, times);
+                var avgTime = Math.round(times.reduce(function(a, b) { return a + b; }, 0) / times.length);
+
+                if (failed > 0) allPassed = false;
+
+                html += '<tr>' +
+                    '<td><strong>' + name + '</strong></td>' +
+                    '<td style="color: var(--success-color)">' + passed + '</td>' +
+                    '<td style="color: ' + (failed > 0 ? 'var(--error-color)' : 'var(--success-color)') + '">' + failed + '</td>' +
+                    '<td>' + codes + '</td>' +
+                    '<td>avg ' + avgTime + 'ms (min ' + minTime + 'ms, max ' + maxTime + 'ms)</td>' +
+                '</tr>';
+            });
+
+            html += '</tbody></table>';
+            html += '<p class="ma-small ma-muted">Source: <a href="https://check-host.net" target="_blank" rel="noopener">check-host.net</a> (external service).</p>';
+
+            // If all endpoints passed all nodes, show a success banner and suggest green status
+            if (allPassed) {
+                html = '<div class="ma-banner ma-success" style="margin-bottom:12px">' +
+                    '<span class="ma-icon">✓</span>' +
+                    '<div><strong>External path check passed</strong><p>All 3 endpoints reachable from all check-host.net vantage points.</p></div>' +
+                '</div>' + html;
+            }
+
+            results.innerHTML = html;
+            button.disabled = false;
+        }
+    })();
+</script>
+{% endblock %}

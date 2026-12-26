@@ -1,0 +1,481 @@
+{% extends 'base.html' %}
+{% block title %}Simulator{% endblock %}
+{% block heading %}Simulator{% endblock %}
+{% block description %}Try an Alexa intent and inspect its request and response.{% endblock %}
+{% block content %}
+<section class="ma-panel">
+  <div class="ma-panelhead"><h2>Test request</h2></div>
+  <div class="ma-testcontrols">
+    <label class="ma-field">Intent<select id="intent"></select></label>
+    <label class="ma-field">Language<select id="language">
+      <option value="en-GB" selected>English (UK) · en-GB</option>
+      <option value="en-US">English (US) · en-US</option>
+      <option value="de-DE">German (Germany) · de-DE</option>
+      <option value="en-AU">English (Australia) · en-AU</option>
+      <option value="en-CA">English (Canada) · en-CA</option>
+      <option value="en-IN">English (India) · en-IN</option>
+      <option value="es-ES">Spanish (Spain) · es-ES</option>
+      <option value="es-MX">Spanish (Mexico) · es-MX</option>
+      <option value="es-US">Spanish (US) · es-US</option>
+      <option value="fr-CA">French (Canada) · fr-CA</option>
+      <option value="fr-FR">French (France) · fr-FR</option>
+      <option value="it-IT">Italian (Italy) · it-IT</option>
+      <option value="nl-NL">Dutch (Netherlands) · nl-NL</option>
+      <option value="pt-BR">Portuguese (Brazil) · pt-BR</option>
+    </select></label>
+  </div>
+  <div class="ma-actions"><button class="ma-button ma-primary" id="send"><svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="6 3 20 12 6 21 6 3"/></svg> Send test intent</button></div>
+  <div class="ma-note">A simulator response verifies request handling. Actual Echo playback still needs a device test.</div>
+</section>
+<div class="ma-editors">
+  <section class="ma-panel">
+    <div class="ma-panelhead"><h2>Request payload</h2></div>
+    <label class="ma-small ma-muted" for="payload">Editable JSON sent with this test.</label>
+    <p class="ma-small ma-error" id="payload-error" hidden></p>
+    <textarea id="payload" class="ma-editor" spellcheck="false">{
+  "version": "1.0",
+  "request": {
+    "type": "IntentRequest",
+    "intent": { "name": "" }
+  }
+}</textarea>
+  </section>
+  <section class="ma-panel">
+    <div class="ma-panelhead"><h2>Response</h2></div>
+    <p class="ma-small ma-muted ma-response-status" id="response-status">Send a test to view its response.</p>
+    <div id="response" class="ma-editor" aria-live="polite">No response yet.</div>
+    <div id="audio-controls" class="ma-actions" style="display:none;margin-top:12px">
+      <button id="btn-play" class="ma-button" title="Play/Pause">⏯</button>
+      <div id="now-playing" class="ma-small ma-muted">(no audio)</div>
+    </div>
+    <audio id="sim-audio" style="display:none"></audio>
+  </section>
+</div>
+{% endblock %}
+{% block scripts %}
+<script type="module">
+    async function loadIntents(){
+      const res = await fetch('/simulator/api');
+      const j = await res.json();
+      const sel = document.getElementById('intent');
+      sel.innerHTML = '';
+      (j.intents||[]).forEach(it=>{
+        const opt = document.createElement('option');
+        opt.value = it.name;
+        const intentName = (it.name || '').replace(/^AMAZON\./, '');
+        const samples = it.samples || [];
+        const humanName = samples.length ? samples[0] : intentName.replace(/Intent$/, '');
+        opt.textContent = humanName + ' - ' + intentName;
+        sel.appendChild(opt);
+      });
+      // populate payload for first selection
+      if(sel.options.length){
+        const first = sel.options[sel.selectedIndex].value;
+        try{ await loadPayload(first); }catch(e){}
+      }
+    }
+
+    async function loadPayload(intentName){
+      try{
+        const r = await fetch('/simulator/payload?intent=' + encodeURIComponent(intentName));
+        const j = await r.json();
+        const ta = document.getElementById('payload');
+        ta.value = JSON.stringify(j, null, 2);
+      }catch(e){
+        // leave existing payload
+      }
+    }
+
+    // Rewrite only request.locale in the payload textarea (preserves manual edits).
+    // Returns true on success; false when JSON is invalid or it has no request object.
+    function applyLocaleToPayload(locale){
+      const ta = document.getElementById('payload');
+      const errEl = document.getElementById('payload-error');
+      let obj = null;
+      try{
+        obj = JSON.parse(ta.value);
+      }catch(e){
+        if(errEl){ errEl.hidden = false; errEl.textContent = 'Payload JSON is not valid — fix it before changing the language.'; }
+        return false;
+      }
+      if(!obj || typeof obj !== 'object' || !obj.request || typeof obj.request !== 'object'){
+        if(errEl){ errEl.hidden = false; errEl.textContent = 'Payload has no request object — cannot set the language.'; }
+        return false;
+      }
+      obj.request.locale = locale;
+      ta.value = JSON.stringify(obj, null, 2);
+      if(errEl){ errEl.hidden = true; errEl.textContent = ''; }
+      return true;
+    }
+
+    // Keep the payload locale in step with the select after each payload load.
+    function syncPayloadLocale(){
+      const langEl = document.getElementById('language');
+      if(langEl) applyLocaleToPayload(langEl.value);
+    }
+
+    document.getElementById('language').addEventListener('change', (e)=>{
+      applyLocaleToPayload(e.target.value);
+    });
+
+    document.getElementById('intent').addEventListener('change', async (e)=>{
+      const name = e.target.value;
+      await loadPayload(name);
+      syncPayloadLocale();
+    });
+
+    document.getElementById('send').addEventListener('click', async ()=>{
+      const intent = document.getElementById('intent').value;
+      const ta = document.getElementById('payload');
+      let override = null;
+      try{
+        override = JSON.parse(ta.value);
+      }catch(e){
+        if(!confirm('Payload JSON is invalid. Send without override?')){
+          return;
+        }
+        override = null;
+      }
+      const body = { intent: intent };
+      if(override) body.override_payload = override;
+      const respEl = document.getElementById('response');
+      const statusEl = document.getElementById('response-status');
+      respEl.textContent = 'Sending...';
+      if(statusEl) statusEl.textContent = 'Sending test intent…';
+      try{
+        const r = await fetch('/simulator/send', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+        const j = await r.json();
+        if(statusEl) statusEl.textContent = 'Response · HTTP ' + (j && j.status_code !== undefined ? j.status_code : r.status);
+        // Render response into the single response box. Do not clear it after rendering.
+        renderResponse(j);
+      }catch(e){
+        if(statusEl) statusEl.textContent = 'Request failed: ' + e;
+        respEl.textContent = String(e);
+      }
+    });
+
+    // Replace literal "\n" escape sequences in a JSON-encoded body with real newlines.
+    function decodeEscapedBody(rawBody){
+      if(typeof rawBody !== 'string') return rawBody;
+      try{
+        return rawBody.replaceAll(String.raw`\n`, '\n');
+      }catch(e){
+        // best-effort: unescaping only affects presentation; keep the original body on failure
+        return rawBody;
+      }
+    }
+
+    // Parse a response body that may be JSON, double-encoded JSON, or escaped JSON.
+    function tryParseJson(s){
+      let parsed = null;
+      try{
+        parsed = JSON.parse(s);
+        if(typeof parsed === 'string'){
+          try{ parsed = JSON.parse(parsed); }catch(e){
+            // best-effort: value is plain text rather than double-encoded JSON; keep it
+          }
+        }
+        return parsed;
+      }catch(e){
+        // outer parse failed — retry once with common escape sequences unescaped
+      }
+      try{
+        const unescaped = s.replaceAll(String.raw`\"`, '"').replaceAll(String.raw`\n`, '\n');
+        parsed = JSON.parse(unescaped);
+        if(typeof parsed === 'string'){
+          try{ parsed = JSON.parse(parsed); }catch(e){
+            // best-effort: value is plain text rather than double-encoded JSON; keep it
+          }
+        }
+      }catch(error_){
+        // not JSON even after unescaping; caller falls back to raw rendering
+      }
+      return parsed;
+    }
+
+    // Escape HTML metacharacters before inserting text via innerHTML.
+    function escapeHtml(s){
+      return s.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+    }
+
+    // True when the body contains a "<...>" style tag: "<" + at least one
+    // non-">" character + ">". Equivalent to /<[^>]+>/, implemented as a linear
+    // scan so no regex backtracking is possible.
+    function looksLikeHtml(s){
+      for(let i = s.indexOf('<'); i !== -1; i = s.indexOf('<', i + 1)){
+        if(s[i + 1] !== '>' && s.includes('>', i + 1)) return true;
+      }
+      return false;
+    }
+
+    // Speak the SSML embedded in a raw HTML body, if any.
+    function speakSsmlFromHtml(rawBody){
+      try{
+        const speakMatch = (typeof rawBody === 'string') ? rawBody.match(/<speak[^>]*>[\s\S]*?<\/speak>/i) : null;
+        if(speakMatch && window.speechSynthesis){
+          const tmp = document.createElement('div'); tmp.innerHTML = speakMatch[0];
+          const tts = tmp.textContent || tmp.innerText || '';
+          if(tts && tts.trim()){
+            try{ speechSynthesis.cancel(); }catch(_e){
+              // best-effort: cancelling any current utterance is optional
+            }
+            speechSynthesis.speak(new SpeechSynthesisUtterance(tts));
+          }
+        }
+      }catch(e){
+        // best-effort: TTS of SSML found in raw HTML is optional; ignore failures
+      }
+    }
+
+    // If the skill response contains SSML, play it using the browser TTS
+    function playSsmlFromJson(parsedJson){
+      try{
+        const ssml = parsedJson && parsedJson.response && parsedJson.response.outputSpeech && parsedJson.response.outputSpeech.ssml;
+        if(ssml && window.speechSynthesis){
+          const tmp = document.createElement('div');
+          tmp.innerHTML = ssml;
+          const ttsText = tmp.textContent || tmp.innerText || '';
+          if(ttsText && ttsText.trim()){
+            try{ speechSynthesis.cancel(); }catch(_e){
+              // best-effort: cancelling any current utterance is optional
+            }
+            const utter = new SpeechSynthesisUtterance(ttsText);
+            // optional: set lang if available on payload
+            if(parsedJson.request && parsedJson.request.locale) utter.lang = parsedJson.request.locale;
+            speechSynthesis.speak(utter);
+          }
+        }
+      }catch(e){
+        // best-effort: SSML playback is optional; ignore synthesis failures
+      }
+    }
+
+    // Collect AudioPlayer stream URLs from a directives array.
+    function collectDirectiveUrls(dirs){
+      const urls = [];
+      dirs.forEach(d=>{
+        try{
+          if(d && d.type === 'AudioPlayer.Play'){
+            const stream = d.audioItem && d.audioItem.stream;
+            if(stream){
+              // prefer explicit url, fall back to token if it looks like a URL
+              if(stream.url) urls.push(stream.url);
+              else if(stream.token && typeof stream.token === 'string' && stream.token.startsWith('http')) urls.push(stream.token);
+            }
+          }
+        }catch(_){
+          // best-effort: skip a malformed directive without failing the whole response
+        }
+      });
+      return urls;
+    }
+
+    // Check for AudioPlayer directives and enqueue any stream URLs
+    function playAudioDirectives(parsedJson){
+      try{
+        const dirs = parsedJson && parsedJson.response && parsedJson.response.directives;
+        if(Array.isArray(dirs)){
+          const urls = collectDirectiveUrls(dirs);
+          if(urls.length) enqueueAndPlayUrls(urls);
+        }
+      }catch(e){
+        // best-effort: audio playback from directives is optional; ignore failures
+      }
+    }
+
+    // Render a parsed JSON skill response into the response box.
+    function renderPrettyJson(respBox, obj, parsedJson){
+      // pretty-print JSON inside a <pre>
+      const pretty = JSON.stringify(parsedJson, null, 2);
+      respBox.innerHTML = '<div style="font-weight:600;margin-bottom:8px">Status: ' + (obj.status_code || '') + '</div>' + '<pre style="white-space:pre-wrap;margin:0;">' + escapeHtml(pretty) + '</pre>';
+      playSsmlFromJson(parsedJson);
+      playAudioDirectives(parsedJson);
+    }
+
+    // Render a full skill response ({body, status_code}) into the response box.
+    function renderSkillResponse(respBox, obj){
+      const body = obj.body || '';
+      const rawBody = decodeEscapedBody(body);
+      if(!respBox) return;
+      const parsedJson = (typeof rawBody === 'string') ? tryParseJson(rawBody) : null;
+      if(parsedJson !== null){
+        renderPrettyJson(respBox, obj, parsedJson);
+      }else if(typeof rawBody === 'string' && looksLikeHtml(rawBody)){
+        respBox.innerHTML = '<div style="font-weight:600;margin-bottom:8px">Status: ' + (obj.status_code || '') + '</div>' + rawBody;
+        // also attempt to play SSML if the raw HTML includes a <speak> element
+        speakSsmlFromHtml(rawBody);
+      }else{
+        respBox.textContent = 'Status: ' + (obj.status_code || '') + '\n\n' + rawBody;
+      }
+    }
+
+    // Render a response from the skill send API into the single response box.
+    function renderResponse(obj){
+      const respBox = document.getElementById('response');
+      if(obj && typeof obj === 'object' && ('body' in obj) && ('status_code' in obj)){
+        renderSkillResponse(respBox, obj);
+        return;
+      }
+      // fallback: display JSON/stringified body
+      try{
+        if(respBox) respBox.textContent = JSON.stringify(obj, null, 2);
+      }catch(e){
+        // best-effort: fall back to string coercion when the body is not serializable
+        if(respBox) respBox.textContent = String(obj);
+      }
+    }
+
+    // Make the response pre selectable via Ctrl/Cmd+A when focused
+    try{
+      const respBox = document.getElementById('response');
+      if(respBox){
+        respBox.setAttribute('tabindex', '0');
+        respBox.setAttribute('title', 'Focus and press Ctrl/Cmd+A to select response');
+        respBox.addEventListener('keydown', (e)=>{
+          if((e.ctrlKey || e.metaKey) && (e.key === 'a' || e.key === 'A')){
+            e.preventDefault();
+            let selected = false;
+            try{
+              const range = document.createRange();
+              range.selectNodeContents(respBox);
+              const sel = window.getSelection();
+              sel.removeAllRanges();
+              sel.addRange(range);
+              selected = true;
+            }catch(_){
+              // best-effort: the selection API may be unavailable; fall back to the textarea trick below
+            }
+            if(!selected){
+              // fallback: select entire text by creating a temporary textarea
+              const txt = respBox.textContent || '';
+              const ta = document.createElement('textarea');
+              document.body.appendChild(ta);
+              ta.value = txt;
+              ta.select();
+              setTimeout(()=>{ ta.remove(); }, 50);
+            }
+          }
+        });
+      }
+      // ensure rendered response div is visible (we always render HTML)
+      const renderDiv = document.getElementById('response-render');
+      if(renderDiv) renderDiv.style.display = 'block';
+    }catch(e){
+      // best-effort: response-box enhancements are optional; the page still works without them
+    }
+
+    // Audio playback queue/state
+    const audioEl = document.getElementById('sim-audio');
+    const btnPlay = document.getElementById('btn-play');
+    const nowPlaying = document.getElementById('now-playing');
+    let audioQueue = [];
+    let audioIndex = -1;
+
+    function updateNowPlaying(){
+      if(audioIndex >= 0 && audioQueue[audioIndex]){
+        nowPlaying.textContent = 'Now playing: ' + audioQueue[audioIndex];
+      }else{
+        nowPlaying.textContent = '(no audio)';
+      }
+    }
+
+    function playAtIndex(i){
+      if(!audioQueue.length) return;
+      if(i < 0 || i >= audioQueue.length) return;
+      audioIndex = i;
+      // Ensure we don't request CORS for playback (some hosts don't set CORS headers)
+      try{ audioEl.removeAttribute('crossorigin'); audioEl.crossOrigin = null; }catch(_e){
+        // best-effort: clearing the CORS attribute is a defensive tweak; playback continues without it
+      }
+      audioEl.preload = 'metadata';
+      audioEl.src = audioQueue[audioIndex];
+      audioEl.style.display = '';
+      audioEl.play().catch(()=>{});
+      btnPlay.textContent = 'Pause';
+      updateNowPlaying();
+    }
+
+    function playNext(){
+      if(audioIndex + 1 < audioQueue.length){
+        playAtIndex(audioIndex + 1);
+      } else {
+        // stop at end
+        audioEl.pause();
+        audioEl.currentTime = 0;
+        btnPlay.textContent = 'Play';
+        audioIndex = -1;
+        updateNowPlaying();
+        // hide controls when queue finished
+        try{ document.getElementById('audio-controls').style.display = 'none'; }catch(_){ }
+      }
+    }
+
+    btnPlay.addEventListener('click', ()=>{
+      if(audioEl.paused){
+        if(audioIndex === -1 && audioQueue.length) playAtIndex(0);
+        else audioEl.play().catch(()=>{});
+        btnPlay.textContent = '⏸';
+      } else {
+        audioEl.pause();
+        btnPlay.textContent = '▶';
+      }
+    });
+
+    audioEl.addEventListener('ended', ()=>{ playNext(); });
+    audioEl.addEventListener('play', ()=>{ btnPlay.textContent = '⏸'; });
+    audioEl.addEventListener('pause', ()=>{ btnPlay.textContent = '▶'; });
+
+    // Validate an audio URL: it must parse with an http(s) scheme.
+    function isValidAudioUrl(u){
+      let valid = false;
+      try{
+        const parsed = new URL(u);
+        valid = (parsed.protocol === 'http:' || parsed.protocol === 'https:');
+      }catch(e){
+        // best-effort: an unparseable URL is simply not a valid audio URL
+      }
+      return valid;
+    }
+
+    // Helper to enqueue audio URLs and start playback
+    function enqueueAndPlayUrls(urls){
+      if(!urls || !urls.length) return;
+      // validate URLs and only keep http(s) URLs
+      const valid = urls.filter(u => !!u && isValidAudioUrl(u));
+      if(!valid.length) return;
+      // ensure controls are visible
+      try{ document.getElementById('audio-controls').style.display = 'flex'; }catch(_){ }
+      const startIndex = audioQueue.length === 0 ? 0 : audioQueue.length;
+      audioQueue = audioQueue.concat(valid);
+      if(audioIndex === -1){
+        playAtIndex(startIndex);
+      }
+      updateNowPlaying();
+    }
+
+    // Reflect the payload's own request.locale in the Language select.
+    function initLanguageFromPayload(){
+      const ta = document.getElementById('payload');
+      const langEl = document.getElementById('language');
+      if(!ta || !langEl) return;
+      try{
+        const loc = JSON.parse(ta.value).request.locale;
+        if(loc && Array.from(langEl.options).some(o=>o.value===loc)) langEl.value = loc;
+      }catch(e){ /* payload not yet valid; leave select as-is */ }
+    }
+
+    // Initial intent load (top-level await, equivalent to the previous fire-and-forget
+    // promise chain: every statement above still runs synchronously first).
+    try{
+      await loadIntents();
+    }catch(e){
+      // best-effort: the page stays usable with an empty intent list
+    }
+    // Align the Language select with the loaded payload's locale.
+    try{
+      initLanguageFromPayload();
+    }catch(e){
+      // best-effort: language select defaults are cosmetic
+    }
+</script>
+{% endblock %}

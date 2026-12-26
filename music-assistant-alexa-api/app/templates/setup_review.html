@@ -1,0 +1,118 @@
+{% extends 'setup_base.html' %}
+{% from '_components.html' import banner as readiness %}
+{% block title %}Review &amp; deploy — Alexa skill setup{% endblock %}
+{% block heading %}Review &amp; deploy{% endblock %}
+{% block intro %}
+<p>Confirm exactly what will change before deployment.</p>
+{% endblock %}
+{% block setup_content %}
+<p id="emptyReview">Nothing to review yet. Choose your account and personal skill on the <a href="/setup/step/3">previous step</a>, then select Review settings.</p>
+<section id="approval" class="ma-panel" hidden>
+  {% if done[1] and done[2] and done[3] and not done[4] %}{{ readiness('Ready for your review', 'Your changes have not been deployed. Review the details below before continuing.') }}{% endif %}
+  <div class="ma-panelhead"><h2>Deployment summary</h2></div>
+  <dl id="details"></dl>
+  <p>This replaces the selected locale’s voice model with Music Assistant’s model — invocation name <strong>music assistant</strong> included, so Music Assistant’s own start, pause and resume commands address the skill — while other locales and unrelated package files stay untouched. It updates the HTTPS endpoint and regional endpoints, enables AudioPlayer, applies your APL preference and enables development testing.</p>
+  <p id="newWarning" hidden>Creating a skill adds a new personal skill to this Amazon developer account.</p>
+  <details class="ma-detail"><summary>View configuration</summary><pre id="manifest"></pre></details>
+</section>
+<output id="message" aria-live="polite" hidden></output>
+<section id="reconciliation" class="ma-panel" hidden>
+  <div class="ma-panelhead"><h2>Recover an uncertain import</h2></div>
+  <p>Amazon may have accepted an import without returning its recovery ID. Check the saved skill’s import with Amazon before continuing. Do not clear this block while the operation is running or its result remains unknown.</p>
+  <p>Saved skill: <strong id="reconcileSkill"></strong></p>
+  <label class="ma-field">Type the saved skill ID to confirm<input id="reconcileSkillInput" autocomplete="off" /></label>
+  <label class="ma-field"
+    >Confirmed Amazon result<select id="reconcileResult">
+      <option value="">Choose a confirmed result…</option>
+      <option value="SUCCEEDED">Import succeeded</option>
+      <option value="FAILED">Import failed</option>
+      <option value="NOT_ACCEPTED">Amazon confirmed it was not accepted</option> </select
+  ></label>
+  <label class="ma-field">Amazon confirmation reference or explanation<input id="reconcileReference" maxlength="1000" /><small>Do not include credentials or authorization codes.</small></label>
+  <label class="ma-check"><input id="reconcileConfirmed" type="checkbox" /> I confirmed this result with Amazon and verified no import is still running for this attempt.</label>
+  <div class="ma-actions"><button class="ma-button" id="reconcileImport">Record confirmed result</button></div>
+  <p>This records your confirmation, clears the retry block and requires a fresh review. It does not mark deployment verified or submit another import.</p>
+</section>
+<p>After Amazon confirms deployment, test playback on your Echo. Your Echo must use this Amazon account and the configured locale. No publication or certification is requested.</p>
+{% endblock %}
+{% block setup_actions %}
+<button class="ma-button ma-primary" id="deploy" hidden>Deploy reviewed settings</button>
+{% endblock %}
+{% block page_js %}
+<script>
+  function detail(label, value) {
+    const dt = document.createElement("dt");
+    const dd = document.createElement("dd");
+    dt.textContent = label;
+    dd.textContent = value;
+    el("details").append(dt, dd);
+  }
+
+  function showReview(review, status) {
+    const ready = review && status.phase === "ready";
+    // Summary appears only when a review exists; the "Nothing to review yet"
+    // line only when no review is staged and no outcome is being reported.
+    // (Outcome phases are narrated by the #message live region.)
+    const reporting = ["running", "complete", "failed", "interrupted"].includes(
+      status.phase,
+    );
+    el("approval").hidden = !review;
+    el("deploy").hidden = !ready;
+    el("emptyReview").hidden = Boolean(review) || reporting;
+    if (!ready) return;
+    el("details").replaceChildren();
+    detail(
+      "Action",
+      review.create ? "Create a personal skill" : "Update " + review.skill,
+    );
+    detail("Name", review.name);
+    detail("HTTPS endpoint", review.settings.endpoint);
+    detail("Locale", review.settings.locale);
+    detail("Invocation name", review.invocation);
+    detail("Certificate", review.settings.certificate);
+    detail(
+      "Echo Show display",
+      review.settings.apl ? "Enabled" : "Disabled",
+    );
+    detail("Locales retained", review.locales.join(", "));
+    el("newWarning").hidden = !review.create;
+    el("manifest").textContent = JSON.stringify(review.manifest, null, 2);
+  }
+
+  window.onSetupStatus = (status) => {
+    const busyNow = busy(status);
+    el("deploy").disabled = busyNow || Boolean(status.import_unknown);
+    el("reconciliation").hidden = !status.import_unknown || status.can_resume;
+    el("reconcileSkill").textContent = status.skill_id || "";
+    el("reconcileImport").disabled = busyNow || !status.connected;
+    window.stepMessage(
+      ["ready", "running", "complete", "failed", "interrupted"].includes(
+        status.phase,
+      )
+        ? status.message
+        : "",
+    );
+    showReview(status.review, status);
+  };
+  el("deploy").onclick = () =>
+    action(async () => {
+      const current = window.setupStatus || {};
+      await api("/setup/deploy", { review_id: current.review.id });
+      await refreshBadges();
+    });
+  el("reconcileImport").onclick = () =>
+    action(async () => {
+      const current = window.setupStatus || {};
+      await api("/setup/reconcile-import", {
+        attempt_id: current.import_attempt_id,
+        skill_id: el("reconcileSkillInput").value,
+        result: el("reconcileResult").value,
+        reference: el("reconcileReference").value,
+        confirmed: el("reconcileConfirmed").checked,
+      });
+      el("reconcileReference").value = "";
+      el("reconcileConfirmed").checked = false;
+      await refreshBadges();
+    });
+</script>
+{% endblock %}

@@ -1,0 +1,126 @@
+# -*- coding: utf-8 -*-
+
+import json
+import logging
+import os
+import re
+import sys
+from urllib.parse import quote
+
+from ask_sdk_model.interfaces.alexa.presentation.apl import RenderDocumentDirective
+
+from . import data
+
+# Ensure /app/src is on the Python path for sibling module imports
+_app_src = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _app_src not in sys.path:
+    sys.path.insert(0, _app_src)
+
+
+def _load_apl_template():
+    # type: () -> dict
+    """Load the APL document template from JSON file."""
+    template_path = os.path.join(os.path.dirname(__file__), "apl_document.json")
+    with open(template_path, "r") as f:
+        return json.load(f)
+
+
+def _audio_source(metadata):
+    """Encode the audio URL like the AudioPlayer path (spaces -> %20, flac -> mp3)."""
+    from .util import get_ma_hostname, replace_ip_in_url
+
+    try:
+        hostname = get_ma_hostname(raise_on_http_scheme=False)
+    except ValueError:
+        hostname = ""
+    audio_src = metadata.get("audioSources", "") or ""
+    audio_src = re.sub(r"(?i)\.flac(?=$|\?)", ".mp3", audio_src)
+    if hostname:
+        return replace_ip_in_url(audio_src, hostname)
+    return quote(audio_src, safe=":/%?=&")
+
+
+def _find_components(node, wanted, found):
+    """Collect every component of a given type in an APL document subtree."""
+    if isinstance(node, dict):
+        if node.get("type") in wanted:
+            found.append(node)
+        for value in node.values():
+            _find_components(value, wanted, found)
+    elif isinstance(node, list):
+        for value in node:
+            _find_components(value, wanted, found)
+    return found
+
+
+def _set_autoplay(apl_document, autoplay):
+    targets = _find_components(
+        apl_document.get("layouts", {}), ("Video", "AlexaTransportControls"), []
+    )
+    if not targets:
+        logging.debug("Could not set autoplay in APL template")
+    for component in targets:
+        component["autoplay"] = autoplay
+
+
+def _update_main_template(apl_document, metadata, audio_src):
+    try:
+        main_template_item = apl_document["mainTemplate"]["items"][0]
+        main_template_item.update(
+            {
+                "audioSources": audio_src,
+                "backgroundImageSource": metadata.get("backgroundImageSource", ""),
+                "coverImageSource": metadata.get("coverImageSource", ""),
+                "headerAttributionImage": metadata.get("headerAttributionImage", ""),
+                "headerTitle": metadata.get("headerTitle", ""),
+                "headerSubtitle": metadata.get("headerSubtitle", ""),
+                "primaryText": metadata.get("primaryText", ""),
+                "secondaryText": metadata.get("secondaryText", ""),
+                "trackTiming": metadata.get("trackTiming") or {},
+                "audioNextSource": _voice_next_url(audio_src),
+            }
+        )
+    except (KeyError, IndexError):
+        logging.warning("Could not update mainTemplate in APL document")
+
+
+def add_apl(response_builder, start_paused=False):
+    # type: (ResponseFactory, bool) -> None
+    """Add the RenderDocumentDirective to the response with APL document."""
+    from .util import proxy_apl_metadata
+
+    metadata = proxy_apl_metadata(_get_metadata())
+    if not metadata:
+        logging.warning("No metadata available for APL rendering")
+        return
+
+    audio_src = _audio_source(metadata)
+    apl_document = _load_apl_template()
+    _set_autoplay(apl_document, not start_paused)
+    _update_main_template(apl_document, metadata, audio_src)
+
+    response_builder.add_directive(
+        RenderDocumentDirective(
+            token="playbackToken", document=apl_document, datasources={}
+        )
+    )
+
+
+def _get_metadata():
+    """Use the same request-scoped snapshot as AudioPlayer playback."""
+    try:
+        info = data.get_info()
+    except Exception as e:
+        logging.debug("Could not read request metadata for APL: %s", e)
+        return None
+    return info if info and info.get("audioSources") else None
+
+
+def _voice_next_url(audio_src):
+    """Dummy second source of the Video (see the "VoiceNext" event)."""
+    host = (os.environ.get("SKILL_HOSTNAME") or "").strip().rstrip("/")
+    if host:
+        if not host.startswith("http"):
+            host = "https://" + host
+        return host + "/ma-voice-next.mp3"
+    return (audio_src or "") + "?ma_voice_next=1"

@@ -1,0 +1,176 @@
+{% extends 'setup_base.html' %}
+{% block title %}Choose your skill — Alexa skill setup{% endblock %}
+{% block heading %}Choose your skill{% endblock %}
+{% block intro %}
+<p>Select the personal skill your Echo devices will use.</p>
+{% endblock %}
+{% block setup_content %}
+<section id="skillSetup" class="ma-panel">
+  <div class="ma-panelhead"><h2>Personal skill</h2></div>
+  <form id="skillForm">
+    <label class="ma-field">Alexa language<select id="locale"></select></label>
+    <label class="ma-check"><input id="enable_apl" type="checkbox" /> Show artwork and controls on Echo Show</label>
+    <div class="ma-note">This updates the selected personal skill. Other skills are unaffected.</div>
+    <details class="ma-detail">
+      <summary>Advanced skill settings</summary>
+      <p class="ma-muted ma-small">The public skill endpoint is set on <a href="/setup/step/1">Application settings</a>; the callback URL shown in <a href="/setup/step/2">Connect to Amazon</a> follows it.</p>
+      <label class="ma-field"
+        >HTTPS certificate type<select id="skill_certificate_type">
+          <option value="Trusted">Trusted</option>
+          <option value="Wildcard">Trusted sub-domain</option>
+          <option value="SelfSigned">File</option> </select
+        ><small>Choose Trusted for a normal Nginx Proxy Manager Let’s Encrypt certificate, Trusted sub-domain for a CA-issued wildcard certificate, or File for a self-signed development certificate.</small></label
+      >
+      <div id="certificateFile" hidden>
+        <label class="ma-field"
+          >Public certificate file<input id="certificateUpload" type="file" accept=".pem,.crt,.cer" /><small
+            >One PEM-encoded public certificate, up to 16 KB. Never upload a private key. A file certificate applies to skill development testing; Amazon sign-in still needs publicly trusted HTTPS.</small
+          ></label
+        ><output id="certificateSaved"></output>
+        <button class="ma-button" id="clearCertificate" type="button">Remove saved certificate</button>
+      </div>
+    </details>
+  </form>
+  <output id="message" aria-live="polite" hidden></output>
+  <div id="selection">
+    <h3>Choose your personal skill</h3>
+    <label class="ma-field">Developer account<select id="vendors"><option value="">Choose account…</option></select></label>
+    <label class="ma-field">Skill<select id="skills"><option value="">Choose skill…</option></select></label>
+    <p>The skill ID identifies which skill is updated, even when names are identical. Only development custom skills are shown. Other skills are never deleted.</p>
+    <div class="ma-actions"><button class="ma-button" id="reload">Refresh skill list</button><button class="ma-button" id="resume" hidden>Resume accepted import</button></div>
+  </div>
+</section>
+{% endblock %}
+{% block setup_actions %}
+<button class="ma-button" id="saveSkill" type="submit" form="skillForm">Save settings</button>
+<button class="ma-button ma-primary" id="review">Review settings</button>
+{% endblock %}
+{% block page_js %}
+<script>
+  let certificatePem = "";
+  let accountsLoaded = false;
+
+  function updateCertificate() {
+    el("certificateFile").hidden =
+      el("skill_certificate_type").value !== "SelfSigned";
+    el("certificateSaved").textContent = certificatePem
+      ? "Public certificate loaded. Save settings to retain it."
+      : "No public certificate loaded.";
+  }
+
+  async function loadSkills() {
+    el("skills").replaceChildren();
+    option(el("skills"), "", "Choose skill…");
+    if (!el("vendors").value) return;
+    const body = await api(
+      "/setup/skills?vendor=" + encodeURIComponent(el("vendors").value),
+    );
+    body.skills.forEach((skill) =>
+      option(
+        el("skills"),
+        skill.id,
+        (Object.values(skill.names).join(" / ") || "Unnamed skill") +
+          " — " +
+          skill.id,
+      ),
+    );
+    const current = window.setupStatus || {};
+    if (!current.skill_id && !current.creation_unknown)
+      option(el("skills"), "__create__", "Create a new personal skill");
+    if (current.skill_id) el("skills").value = current.skill_id;
+  }
+
+  window.renderSettings = (body) => {
+    certificatePem = body.values.skill_certificate_pem || "";
+    el("locale").replaceChildren();
+    body.locales.forEach((locale) => {
+      const name = (body.locale_names || {})[locale];
+      const label = name ? name + " · " + locale : locale;
+      option(el("locale"), locale, label);
+    });
+    el("locale").value = body.values.locale;
+    el("enable_apl").checked = body.values.enable_apl;
+    el("skill_certificate_type").value = body.values.skill_certificate_type;
+    updateCertificate();
+  };
+  window.onSetupStatus = async (status) => {
+    const busyNow = busy(status);
+    ["vendors", "skills", "reload", "saveSkill"].forEach(
+      (id) => (el(id).disabled = busyNow),
+    );
+    el("review").disabled = busyNow || Boolean(status.import_unknown);
+    el("resume").hidden = !status.can_resume;
+    el("resume").disabled = busyNow;
+    // No default instruction here: the section heading and fieldset already
+    // label the picker, and the template shows no permanent note on this step.
+    // Only surface a real status/error (accounts failed to load, etc.).
+    window.stepMessage(status.configuration_error || status.message || "");
+    if (status.connected && !accountsLoaded) {
+      const body = await api("/setup/accounts");
+      body.vendors.forEach((v) =>
+        option(el("vendors"), v.id, v.name + " — " + v.id),
+      );
+      accountsLoaded = true;
+      if (status.vendor_id) {
+        el("vendors").value = status.vendor_id;
+        await loadSkills();
+      }
+    }
+  };
+  el("skill_certificate_type").onchange = updateCertificate;
+  el("certificateUpload").onchange = () =>
+    action(async () => {
+      const file = el("certificateUpload").files[0];
+      if (!file) return;
+      if (file.size > 16384)
+        throw new Error("Choose a public PEM certificate smaller than 16 KB.");
+      const text = await file.text();
+      if (
+        !text.trim().startsWith("-----BEGIN CERTIFICATE-----") ||
+        text.includes("PRIVATE KEY")
+      )
+        throw new Error("Choose a public PEM certificate, without a private key.");
+      certificatePem = text;
+      updateCertificate();
+    });
+  el("clearCertificate").onclick = () => {
+    certificatePem = "";
+    el("certificateUpload").value = "";
+    updateCertificate();
+  };
+  el("skillForm").onsubmit = (event) => {
+    event.preventDefault();
+    action(async () => {
+      await saveSettings(
+        {
+          locale: el("locale").value,
+          enable_apl: el("enable_apl").checked,
+          skill_certificate_type: el("skill_certificate_type").value,
+          skill_certificate_pem: certificatePem,
+        },
+        [],
+      );
+      window.toast("Saved. Review and deploy separately to update Amazon.");
+    });
+  };
+  el("vendors").onchange = () => action(loadSkills);
+  el("reload").onclick = () => action(loadSkills);
+  el("review").onclick = () =>
+    action(async () => {
+      const skill = el("skills").value;
+      if (!el("vendors").value || !skill)
+        throw new Error("Choose an account and skill first.");
+      await api("/setup/preview", {
+        vendor: el("vendors").value,
+        skill: skill === "__create__" ? "" : skill,
+        create: skill === "__create__",
+      });
+      window.location.assign(base + "/setup/step/4");
+    });
+  el("resume").onclick = () =>
+    action(async () => {
+      await api("/setup/resume", {});
+      await refreshBadges();
+    });
+</script>
+{% endblock %}

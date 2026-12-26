@@ -1,0 +1,88 @@
+{% extends 'base.html' %}
+{% block title %}Invocations{% endblock %}
+{% block heading %}Invocations{% endblock %}
+{% block description %}Inspect recent Alexa requests and their results.{% endblock %}
+{% block page_actions %}{% include '_refresh_button.html' %}{% endblock %}
+{% block content %}
+<section class="ma-panel">
+  <div class="ma-panelhead"><h2>Recent requests</h2></div>
+  <div id="invocations-list">__INVOCATIONS_BODY__</div>
+</section>
+{% endblock %}
+{% block scripts %}
+<script>
+var lastClickedIntentPair = null;
+var lastClickedPre = null;
+
+// Remember the <pre> (and its intent pair) the user clicked inside, by walking
+// up from the click target to the body.
+function rememberPreContext(t){
+    var p = t;
+    while(p && p !== document.body){
+        if(p.tagName && p.tagName.toLowerCase() === 'pre'){
+            lastClickedPre = p;
+            var pair = p.closest('.intent-pair');
+            if(pair) lastClickedIntentPair = pair;
+            break;
+        }
+        if(p.classList && p.classList.contains('intent-pair')){ lastClickedIntentPair = p; break; }
+        p = p.parentNode;
+    }
+}
+
+document.addEventListener('click', function(e){
+    var t = e.target;
+    if(t.classList && t.classList.contains('intent-toggle')){
+        var id = t.getAttribute('aria-controls');
+        var pair = id ? document.getElementById(id) : null;
+        if(!pair) return;
+        var show = t.getAttribute('aria-expanded') !== 'true';
+        // Collapse any other open detail so only one payload shows at a time.
+        document.querySelectorAll('.intent-toggle[aria-expanded="true"]').forEach(function(other){
+            if(other !== t){
+                other.setAttribute('aria-expanded','false');
+                var otherPair = document.getElementById(other.getAttribute('aria-controls'));
+                if(otherPair) otherPair.style.display = 'none';
+            }
+        });
+        pair.style.display = show ? 'block' : 'none';
+        t.setAttribute('aria-expanded', show ? 'true' : 'false');
+        lastClickedIntentPair = pair;
+        lastClickedPre = null;
+        return;
+    }
+    // If user clicks inside a payload/response area, remember that pair and the specific <pre>
+    lastClickedPre = null;
+    rememberPreContext(t);
+});
+
+// Ctrl/Cmd+A behavior: if user last clicked inside an intent pair, select only
+// the payload/response pre block instead of selecting the whole document.
+document.addEventListener('keydown', function(e){
+    var isMac = navigator.platform.toUpperCase().includes('MAC');
+    var aPressed = (e.key && (e.key === 'a' || e.key === 'A'));
+    var range, sel;
+    if(!aPressed) return;
+    if((isMac && e.metaKey) || (!isMac && e.ctrlKey)){
+        if(lastClickedPre){
+            e.preventDefault();
+            range = document.createRange();
+            range.selectNodeContents(lastClickedPre);
+            sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            return;
+        }
+        if(lastClickedIntentPair){
+            e.preventDefault();
+            range = document.createRange();
+            range.selectNodeContents(lastClickedIntentPair);
+            sel = window.getSelection();
+            sel.removeAllRanges();
+            sel.addRange(range);
+            return;
+        }
+    }
+});
+</script>
+{% endblock %}
