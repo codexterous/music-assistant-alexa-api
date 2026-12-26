@@ -12,6 +12,7 @@ import music_assistant_api as ma_api
 import swagger_ui as maa_swagger
 from app_settings import initialize
 from ask_sdk_core.skill import CustomSkill
+from dashboard_music_http import MUSIC_SKILL_PATHS, music_skill
 from endpoints import devices_bp, invocations_bp, simulator_bp, status_bp
 from env_secrets import get_env_secret
 from flask import Flask, Response, g, jsonify, redirect, request, send_from_directory
@@ -30,8 +31,8 @@ from skill.lambda_function import (
 )
 from skill_deployment import register_setup
 from werkzeug.middleware.dispatcher import DispatcherMiddleware
-from werkzeug.wrappers import Response as BaseResponse
 from werkzeug.middleware.proxy_fix import ProxyFix
+from werkzeug.wrappers import Response as BaseResponse
 
 initialize()
 
@@ -329,7 +330,7 @@ def _check_app_basic_auth():
         return None
     # Allow the Alexa skill POST endpoint to be called without app-level auth
     if request.path in ("/health", "/test-audio.mp3") or (
-        request.path == "/" and request.method == "POST"
+        request.method == "POST" and request.path in ("/", *MUSIC_SKILL_PATHS)
     ):
         return None
     # Read credentials from secrets (APP_USERNAME/APP_PASSWORD)
@@ -457,7 +458,7 @@ register_setup(app)
 app.config["INTENT_LOGS"] = []
 app.config["INTENT_LOGS_MAXLEN"] = 500
 
-for blueprint in (status_bp, invocations_bp, simulator_bp, devices_bp):
+for blueprint in (status_bp, invocations_bp, simulator_bp, devices_bp, music_skill):
     app.register_blueprint(blueprint)
 
 
