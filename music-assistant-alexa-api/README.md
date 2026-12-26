@@ -189,6 +189,11 @@ seek time to that field would seek again within audio that already starts at
 the requested point. A native track-relative clock would require a seekable
 stream for the full track.
 
+Use the title from MA's playback push for the starting item. Upcoming items
+use the library title with its version, such as `Plush (Acoustic)`. Keeping
+this title consistent lets HA compare the group and queue without treating
+different versions of the same song as interchangeable.
+
 A same-item seek reuses the content ID returned to Alexa, including a seek
 to the beginning. Every replacement playback has its own queue ID and asks
 Alexa to deactivate the previous queue for that account. Late prefetch for
