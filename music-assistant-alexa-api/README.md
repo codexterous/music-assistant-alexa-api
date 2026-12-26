@@ -66,15 +66,17 @@ Set these values in the pilot's Configuration tab.
 | Option | Value |
 | --- | --- |
 | `dashboard_music_player_id` | Music Assistant's player ID for the Alexa group |
-| `dashboard_music_handoff_phrase` | Name of the launch alias in the development skill catalog |
-| `dashboard_music_handoff_entity` | Catalog entity ID of that alias |
+| `dashboard_music_handoff_phrase` | Optional spoken launch alias in the skill catalog |
+| `dashboard_music_handoff_entity` | Optional catalog entity ID of that alias |
 | `dashboard_music_webhook_id` | Random secret of at least 32 URL-safe characters shared with the local HA automation |
 
 In Home Assistant, create a webhook-triggered automation with the same secret.
 Limit the trigger to local POST requests. The action sends a fixed command to
-a physical Echo in the group. Alexa groups accept native playback but do not
-accept the initial text command themselves. Use the existing Alexa Media
-Player integration for this action.
+a physical Echo in the group. Alexa groups accept native playback but do not accept the initial
+command themselves. For Alexa+, create a routine with the Custom action
+"play music on Dashboard Music in the Whole Home group" and select a physical
+Echo in the group. Invoke that routine through the existing Alexa Media Player
+integration. An older text command can resolve the same words differently.
 
 ```yaml
 alias: Dashboard Music Whole Home handoff
@@ -88,13 +90,15 @@ actions:
     target:
       entity_id: media_player.echo_group_member
     data:
-      media_content_type: custom
-      media_content_id: ask Dashboard Music to play the launch alias on Whole Home
+      media_content_type: routine
+      media_content_id: Dashboard Music Whole Home
 mode: single
 ```
 
-The catalog entry is an alias Alexa can resolve. The selected Music Assistant
-queue supplies all track order, titles, durations, artwork, and audio URLs.
+A plain request to play music on the skill can claim the queue during its
+short launch window. A named catalog alias can also claim it when configured.
+The selected Music Assistant queue supplies the track order, titles, durations,
+artwork, and audio URLs.
 The app reads it with the existing Music Assistant control API URL and token.
 Only the opted-in player's playback pushes launch this path. The app uses the
 MA 2.11 MP3 `/single/` route for each item in the current session. Its public
@@ -104,7 +108,9 @@ The pilot snapshots up to 500 items and keeps the latest launch only. Queue
 edits or new Endless Mix tracks after launch aren't included in that snapshot.
 Alexa can ask for Next while it buffers, so the app returns the next item
 without issuing any command to Music Assistant. The app does not infer actual
-progress from queue lookups. Verify native playback and controls on the Echoes
-separately from HA accepting the launch command.
+progress from queue lookups. A launch succeeds when Alexa requests the first
+item with Initiate. If it never arrives, the app discards the pending snapshot
+before answering Music Assistant so a late callback cannot start music.
+Verify native playback and controls on the Echoes separately from Initiate.
 
 [Amazon Music Skill API](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-reference-overview.html)

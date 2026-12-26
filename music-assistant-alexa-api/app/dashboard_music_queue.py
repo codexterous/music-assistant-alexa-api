@@ -112,19 +112,34 @@ def user_id(payload: Mapping[str, object]) -> str:
 
 
 def is_handoff(payload: Mapping[str, object], entity_id: str, phrase: str) -> bool:
-    """Match the catalog's launch alias in Alexa's resolved search attributes."""
+    """Match a plain provider launch or the configured catalog alias."""
     selection = obj(payload.get("selectionCriteria"))
     attributes = selection.get("attributes")
     if not isinstance(attributes, list):
         return False
+    # A device asking the selected provider to "play music" can omit a
+    # particular album, artist or track. Accept only an empty selection or
+    # a generic music category. The caller still requires a pending MA start.
+    if all(
+        obj(attribute).get("type") == "MEDIA_TYPE"
+        and obj(attribute).get("value") in ("MUSIC", "TRACK")
+        and not obj(attribute).get("entityId")
+        for attribute in attributes
+    ):
+        return True
+
     for raw_attribute in attributes:
         attribute = obj(raw_attribute)
         # Catalog search includes scoped entity IDs, e.g. playlist.my-handoff.
         resolved_id = attribute.get("entityId")
-        if resolved_id in (entity_id, f"playlist.{entity_id}"):
+        if entity_id and resolved_id in (entity_id, f"playlist.{entity_id}"):
             return True
         value = attribute.get("value")
-        if isinstance(value, str) and value.strip().casefold() == phrase.casefold():
+        if (
+            phrase
+            and isinstance(value, str)
+            and value.strip().casefold() == phrase.casefold()
+        ):
             return True
     return False
 
