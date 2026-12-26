@@ -158,8 +158,13 @@ that position. Alexa Media Player can report a voice Stop as paused. MA
 accepts recent observations of the currently launched playlist and starting
 track. It cannot apply a later track's position to the starting stream.
 
-Alexa may fetch the next track while the current track is streaming. MA
-2.11.2's Spotify Soloist backend supports one source stream. That limit can
-cause Spotify prefetch and skip requests to time out.
+Alexa can request the next item either for prefetch or because the user asked
+to skip. Prefetch leaves the queue alone. An explicit Next tells MA to play
+the requested item in a new stream session. This lets single-stream sources
+such as Spotify Soloist release the outgoing track first. The replacement
+push updates stream URLs and IDs in the existing Alexa queue and skips the
+launch routine. If MA takes too long to prepare the replacement, the callback
+returns an error and rejects the late push. Alexa's automatic prefetch can
+still time out while Soloist is occupied with the current track.
 
 [Amazon Music Skill API](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-reference-overview.html)

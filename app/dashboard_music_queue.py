@@ -27,7 +27,7 @@ class Track:
     artists: tuple[str, ...]
 
     def queue_item(
-        self, content_id: str, index: int, count: int, expires: datetime
+        self, stream_session: str, index: int, count: int, expires: datetime
     ) -> dict[str, object]:
         """Build the item Alexa can buffer before it finishes the prior track."""
         metadata: dict[str, object] = {
@@ -47,7 +47,7 @@ class Track:
             ],
             "rules": {"feedbackEnabled": False},
             "stream": {
-                "id": f"{content_id}-{self.item_id}",
+                "id": f"{stream_session}-{self.item_id}",
                 "uri": self.audio_url,
                 "offsetInMilliseconds": 0,
                 "validUntil": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -63,6 +63,7 @@ class Playback:
     tracks: tuple[Track, ...]
     start_index: int
     expires_at: float
+    stream_session: str = ""
 
     def item(self, index: int) -> dict[str, object]:
         """Describe a track at its position in this playback snapshot."""
@@ -71,7 +72,7 @@ class Playback:
         remaining = min(ITEM_CACHE_SECONDS, max(0, self.expires_at - monotonic()))
         expires = datetime.now(UTC) + timedelta(seconds=remaining)
         return self.tracks[index].queue_item(
-            self.content_id, index, len(self.tracks), expires
+            self.stream_session or self.content_id, index, len(self.tracks), expires
         )
 
 

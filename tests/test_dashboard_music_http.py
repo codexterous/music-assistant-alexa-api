@@ -1,5 +1,6 @@
 """Verify the real queue handoff through both Flask entry points."""
 
+import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from threading import Event
@@ -8,7 +9,7 @@ import dashboard_music
 from dashboard_music_http import _request_verifier
 from flask.testing import FlaskClient
 from freezegun import freeze_time
-from pytest import MonkeyPatch
+from pytest import MonkeyPatch, mark
 
 GROUP = "music-assistant-group"
 AUTH = ("test-user", "test-password")
@@ -203,6 +204,96 @@ def test_custom_playback_and_group_metadata_do_not_launch(
     assert update.json == {"status": "ok", "pageLive": False}
     assert client.get("/ma/latest-url", auth=AUTH).json["playerId"] == "another-echo"
     assert dashboard_music._playback is None
+
+
+@mark.parametrize("late", (False, True))
+def test_voice_next_serves_the_new_ma_session_without_relaunching(
+    client: FlaskClient, monkeypatch: MonkeyPatch, late: bool
+) -> None:
+    """
+    Prefetch can ask for the next URI without changing the queue. Spoken Next
+    must replace the old MA stream so a single-stream provider can open the
+    requested item. The MA push should feed the existing Alexa player, and a
+    repeated callback for the same source item must not advance it again.
+    A push after Alexa's response budget must fail without launching audio
+    through the Home Assistant routine.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(dashboard_music, "_initiated", Event())
+    monkeypatch.setattr(dashboard_music, "_skip_request", None)
+    now = 10.0
+    monkeypatch.setattr(dashboard_music, "monotonic", lambda: now)
+    monkeypatch.setattr(_request_verifier, "verify", lambda *_args: None)
+    content_id = ""
+    starts = 0
+    replacements: list[str] = []
+
+    def dispatch() -> None:
+        """Open the Alexa queue once through Home Assistant's launch path."""
+        nonlocal content_id, starts
+        starts += 1
+        assert starts == 1
+        search = client.post(SKILL_PATH, json=_search()).json
+        content_id = search["payload"]["content"]["id"]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        assert (
+            "playbackMethod" in client.post(SKILL_PATH, json=initiate).json["payload"]
+        )
+
+    async def play_replacement(queue_id: str, item_id: str) -> None:
+        """Stand in for MA's new stream push after it releases its old session."""
+        nonlocal now
+        assert queue_id == GROUP
+        assert item_id == "item-c"
+        replacements.append(item_id)
+        update = {
+            **_push(),
+            "streamUrl": START.replace("/session/", "/replacement/").replace(
+                "/item-b/", "/item-c/"
+            ),
+        }
+
+        # Flask handles the provider POST on a different thread while the
+        # Amazon callback is waiting for the command.
+        def push_replacement() -> int:
+            """Send the replacement through the real MA stream push handler."""
+            return (
+                client.application.test_client()
+                .post(PUSH_PATH, auth=AUTH, json=update)
+                .status_code
+            )
+
+        if late:
+            now += dashboard_music.SKIP_BUDGET_SECONDS + 1
+        assert await asyncio.to_thread(push_replacement) == (503 if late else 200)
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    monkeypatch.setattr(dashboard_music, "_play_replacement", play_replacement)
+    assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+    reference = {"contentId": content_id, "id": "item-b"}
+    payload = {"currentItemReference": reference, "isUserInitiated": False}
+    prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", payload)
+    original = client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["stream"]
+    assert "/session/" in original["uri"]
+    assert replacements == []
+
+    spoken = _directive(
+        "Alexa.Audio.PlayQueue", "GetNextItem", {**payload, "isUserInitiated": True}
+    )
+    for _ in range(2):
+        answer = client.post(SKILL_PATH, json=spoken).json["payload"]
+        if late:
+            assert answer["type"] == "INTERNAL_ERROR"
+        else:
+            item = answer["item"]
+            assert "/replacement/" in item["stream"]["uri"]
+            assert original["id"] != item["stream"]["id"]
+            assert item["id"] == "item-c"
+    assert replacements == ["item-c"]
+    assert starts == 1
 
 
 def test_ambiguous_webhook_failure_discards_the_pending_launch(
