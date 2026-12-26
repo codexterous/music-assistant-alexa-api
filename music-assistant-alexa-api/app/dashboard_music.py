@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import isfinite
 from pathlib import Path
 from threading import Event, Lock
@@ -24,6 +24,7 @@ from dashboard_music_queue import (
     SEARCH,
     Playback,
     Track,
+    continued_item,
     error,
     handle_playback,
     is_handoff,
@@ -98,6 +99,100 @@ class SkipRequest:
 
 
 _skip_request: SkipRequest | None = None
+
+
+@dataclass
+class SeekRequest:
+    """Own one dashboard position until Alexa asks for the replacement stream."""
+
+    before: Playback
+    position: int
+    deadline: float
+    token: str = field(default_factory=lambda: uuid4().hex)
+    complete: Event = field(default_factory=Event)
+    message_id: str = ""
+    result: dict[str, Any] | None = None
+    result_session: str = ""
+
+
+# HA reserves a seek before sending native Next. Only its signed callback may
+# act on that reservation. Retain recent message IDs to handle Alexa retries
+# without letting a retried seek turn into a second command or a track skip.
+_seek_request: SeekRequest | None = None
+_seek_callbacks: dict[str, SeekRequest] = {}
+SEEK_CALLBACK_SECONDS = 4.0
+SEEK_CALLBACK_HISTORY = 8
+
+
+def reserve_seek(commands: Mapping[str, object]) -> tuple[int, str]:
+    """Reserve a position for the playing group before HA issues native Next."""
+    global _seek_request
+    position = commands.get("position")
+    if type(position) not in (int, float) or not isfinite(position) or position < 0:
+        return 400, ""
+
+    with _state_lock:
+        playback = _playback
+        now = monotonic()
+        if (
+            playback is None
+            or not _initiated.is_set()
+            or now >= playback.expires_at
+            or playback.start_index + 1 >= len(playback.tracks)
+        ):
+            return 409, ""
+
+        # The name published by Alexa can briefly be the name of the skill.
+        # Require the exact track too, so another provider cannot use this seek.
+        labels = {_option("dashboard_music_handoff_phrase"), "Dashboard Music"}
+        labels.discard("")
+        track = playback.tracks[playback.start_index]
+        playlist = commands.get("playlist")
+        if (
+            not isinstance(playlist, str)
+            or playlist not in labels
+            or commands.get("title") != track.title
+            or position * 1000 >= track.duration_ms
+        ):
+            return 409, ""
+
+        pending = _seek_request
+        replacing = _skip_request
+        if (
+            replacing is not None
+            and replacing.before is playback
+            and now < replacing.deadline + SKIP_LATE_PUSH_SECONDS
+        ):
+            return 423, ""
+        if (
+            pending is not None
+            and pending.before is playback
+            and (
+                pending.message_id
+                and not pending.complete.is_set()
+                or now < pending.deadline + SKIP_BUDGET_SECONDS
+            )
+        ):
+            return 423, ""
+
+        _seek_request = SeekRequest(
+            playback, int(position), now + SEEK_CALLBACK_SECONDS
+        )
+        return 202, _seek_request.token
+
+
+def wait_for_seek(token: str) -> int:
+    """Confirm a reserved seek without issuing a second playback command."""
+    with _state_lock:
+        seek = _seek_request
+        if seek is None or token != seek.token:
+            return 409
+
+    # Wait outside the lock so Alexa can claim the seek and MA can push audio.
+    limit = seek.deadline + SKIP_BUDGET_SECONDS
+    if not seek.complete.wait(max(0, limit - monotonic())):
+        return 504
+    return 204 if seek.result and "item" in seek.result["payload"] else 502
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -407,7 +502,9 @@ def _dispatch() -> None:
             raise OSError("Home Assistant did not acknowledge the handoff.")
 
 
-async def _play_replacement(queue_id: str, item_id: str) -> None:
+async def _play_replacement(
+    queue_id: str, item_id: str, seek_position: int | None = None
+) -> None:
     """Ask the current MA queue to release its stream and play a specific item."""
     server_url = get_env_secret("MA_API_URL")
     token = get_env_secret("MA_API_TOKEN")
@@ -419,8 +516,23 @@ async def _play_replacement(queue_id: str, item_id: str) -> None:
         MusicAssistantClient(server_url, session, token=token) as client,
     ):
         queue = await client.send_command("player_queues/get", queue_id=queue_id)
-        if obj(queue).get("state") not in ("playing", "paused"):
+        queue = obj(queue)
+        if queue.get("state") not in ("playing", "paused"):
             raise ValueError("The Music Assistant queue already stopped.")
+
+        if seek_position is not None:
+            # Alexa confirmed the old item. MA may have since moved on. Do not
+            # seek a different track or restart the previous item in that case.
+            if obj(queue.get("current_item")).get("queue_item_id") != item_id:
+                raise ValueError("The Music Assistant queue already changed tracks.")
+            await client.send_command(
+                "player_queues/play_index",
+                queue_id=queue_id,
+                index=item_id,
+                seek_position=seek_position,
+                fade_in=False,
+            )
+            return
 
         # Use Alexa's requested item, since Alexa may have played further into
         # the snapshot than MA's reported position.
@@ -482,9 +594,12 @@ def _accept_skip_push(payload: Mapping[str, object], stream_url: str) -> bool | 
 
 
 def _voice_next(
-    directive: Mapping[str, object], before: Playback, item_id: str
+    directive: Mapping[str, object],
+    before: Playback,
+    item_id: str,
+    seek_position: int | None = None,
 ) -> dict[str, Any]:
-    """Ask MA to rotate the stream for a signed, user-requested advance."""
+    """Ask MA to replace the stream in response to a signed Next callback."""
     global _skip_request
     started = monotonic()
     request = SkipRequest(before, item_id, started + SKIP_BUDGET_SECONDS)
@@ -504,7 +619,10 @@ def _voice_next(
     async def replace_stream() -> None:
         """Keep the MA control call within the Alexa response budget."""
         async with asyncio.timeout(max(0, request.deadline - monotonic())):
-            await _play_replacement(_player(), item_id)
+            if seek_position is None:
+                await _play_replacement(_player(), item_id)
+            else:
+                await _play_replacement(_player(), item_id, seek_position)
 
     # MA pushes the new URL before acknowledging play_index. Its request must
     # be able to enter launch() and acquire _state_lock independently.
@@ -533,8 +651,60 @@ def _voice_next(
                 "INTERNAL_ERROR", "Music Assistant could not start the next track."
             )
 
+        if seek_position is not None:
+            logger.info("Alexa group seek prepared in %.2fs", monotonic() - started)
+            return continued_item(after)
         logger.info("Alexa voice skip prepared in %.2fs", monotonic() - started)
         return handle_playback(directive, after)
+
+
+def _seek_next(
+    directive: Mapping[str, object], playback: Playback
+) -> dict[str, Any] | None:
+    """Consume a reserved seek only from an explicit Next on the current item."""
+    message_id = obj(directive.get("header")).get("messageId")
+    reference = obj(obj(directive.get("payload")).get("currentItemReference"))
+    track = playback.tracks[playback.start_index]
+    with _state_lock:
+        if isinstance(message_id, str) and (
+            previous := _seek_callbacks.get(message_id)
+        ):
+            if previous.result_session == playback.stream_session and previous.result:
+                return previous.result
+            return error("INTERNAL_ERROR", "This seek is pending or was superseded.")
+
+        seek = _seek_request
+        if (
+            seek is None
+            or seek.before is not playback
+            or reference.get("id") != track.item_id
+        ):
+            return None
+        if monotonic() >= seek.deadline:
+            # A delayed response to HA's command must not advance to another
+            # item. After the callback window closes, normal Next can resume.
+            if monotonic() < seek.deadline + SKIP_BUDGET_SECONDS:
+                return error("INTERNAL_ERROR", "The seek request expired.")
+            return None
+        if not isinstance(message_id, str) or not message_id or seek.message_id:
+            return error("INTERNAL_ERROR", "The seek is in progress.")
+
+        seek.message_id = message_id
+        if len(_seek_callbacks) == SEEK_CALLBACK_HISTORY:
+            _seek_callbacks.pop(next(iter(_seek_callbacks)))
+        _seek_callbacks[message_id] = seek
+
+    # MA sends a new stream URL back to this worker while the callback waits.
+    # Publishing the claim before releasing the lock prevents double seeks.
+    try:
+        answer = _voice_next(directive, playback, track.item_id, seek.position)
+        with _state_lock:
+            seek.result = answer
+            if _playback and "item" in answer["payload"]:
+                seek.result_session = _playback.stream_session
+        return answer
+    finally:
+        seek.complete.set()
 
 
 def launch(
@@ -691,5 +861,10 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
         and isinstance(item_id, str)
         and item_id != playback.tracks[playback.start_index].item_id
     ):
-        return _voice_next(directive, playback, item_id)
+        seek_answer = _seek_next(directive, playback)
+        return (
+            seek_answer
+            if seek_answer is not None
+            else _voice_next(directive, playback, item_id)
+        )
     return answer
