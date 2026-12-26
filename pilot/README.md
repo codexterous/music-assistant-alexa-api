@@ -165,6 +165,17 @@ queue, so later Next prefetches get a clean end-of-queue response. The Home
 Assistant automation sends MA Stop only when a spoken Stop successfully retired
 that queue. Pause reports keep the current queue available for Resume.
 
+### Seek inside the running group queue
+
+Home Assistant reserves the observed track and a position in seconds with
+local `POST /dashboard-music/seek` using the same Bearer credential. After a
+reservation, HA sends native Next to the group. The signed user-initiated
+callback returns the current item with a new Music Assistant stream. Only
+ordinary prefetches get the next song while the reservation is pending.
+HA uses the returned reservation ID to wait for the replacement. Alexa
+still measures its on-device progress from the start of the replacement stream.
+Keep the seek endpoint blocked at the public proxy.
+
 Alexa can request the next item either for prefetch or because the user asked
 to skip. Prefetch leaves the queue alone. An explicit Next tells MA to play
 the requested item in a new stream session. This lets single-stream sources

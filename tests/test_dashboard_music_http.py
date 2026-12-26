@@ -60,6 +60,9 @@ def _configure(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard_music, "_launch_started_at", 0.0, raising=False)
     monkeypatch.setattr(dashboard_music, "_retired_queue", None)
     monkeypatch.setattr(dashboard_music, "_latest_stop_at", 0.0, raising=False)
+    monkeypatch.setattr(dashboard_music, "_skip_request", None)
+    monkeypatch.setattr(dashboard_music, "_seek_request", None)
+    monkeypatch.setattr(dashboard_music, "_seek_callbacks", {})
 
 
 def _push(player_id: str = GROUP, launch: bool = True) -> dict[str, object]:
@@ -98,6 +101,86 @@ async def _read_queue(queue_id: str) -> list[dict[str, object]]:
     """Return the existing group queue at the external MA API boundary."""
     assert queue_id == GROUP
     return ITEMS
+
+
+@mark.parametrize("position", [0, 15])
+def test_group_seek_replaces_the_current_stream_in_the_active_queue(
+    client: FlaskClient, monkeypatch: MonkeyPatch, position: int
+) -> None:
+    """
+    An authorized HA seek waits for an explicit signed Next for the same item.
+    Prefetch still gets its ordinary successor. The seek keeps the current item
+    and queue and sends exactly one MA command, even when Alexa retries.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(_request_verifier, "verify", lambda *args: None)
+    seek_path = "/dashboard-music/seek"
+    token = "seek-report-token" * 3
+    auth = {"Authorization": "Bearer " + token}
+    monkeypatch.setenv("DASHBOARD_MUSIC_REPORT_TOKEN", token)
+    references: list[dict[str, str]] = []
+    commands: list[tuple[str, str, int]] = []
+
+    def dispatch() -> None:
+        """Simulate the single launch Alexa needs before the seek is possible."""
+        search = client.post(SKILL_PATH, json=_search()).json
+        content_id = search["payload"]["content"]["id"]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        playback = client.post(SKILL_PATH, json=initiate).json["payload"][
+            "playbackMethod"
+        ]
+        references.append(
+            {"contentId": content_id, "queueId": playback["id"], "id": "item-b"}
+        )
+
+    async def replace_stream(queue: str, item: str, requested_position: int) -> None:
+        """Return the stream MA would start at the requested track position."""
+        commands.append((queue, item, requested_position))
+        pushed = {**_push(), "streamUrl": START.replace("/session/", "/seek-session/")}
+        other = client.application.test_client()
+        answer = await asyncio.to_thread(other.post, PUSH_PATH, auth=AUTH, json=pushed)
+        assert answer.status_code == 200
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    monkeypatch.setattr(dashboard_music, "_play_replacement", replace_stream)
+    assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+    seek = {
+        "title": "Selected track (Extended Mix)",
+        "playlist": "Dashboard Music",
+        "position": position,
+    }
+    assert client.post(seek_path, json=seek).status_code == 403
+    reservation = client.post(seek_path, headers=auth, json=seek)
+    assert reservation.status_code == 202
+    assert client.post(seek_path, headers=auth, json=seek).status_code == 423
+
+    ref = {"currentItemReference": references[0]}
+    prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", ref)
+    assert (
+        client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"] == "item-c"
+    )
+    assert commands == []
+
+    callback = _directive(
+        "Alexa.Audio.PlayQueue", "GetNextItem", {**ref, "isUserInitiated": True}
+    )
+    callback["header"]["messageId"] = "same-signed-request"
+    for _ in range(2):
+        response = client.post(SKILL_PATH, json=callback).json["payload"]
+        assert response["item"]["id"] == "item-b"
+        assert response["item"]["stream"]["offsetInMilliseconds"] == 0
+        assert "/seek-session/" in response["item"]["stream"]["uri"]
+
+    completed = client.post(
+        seek_path, headers=auth, json={"wait_for": reservation.json["reservation"]}
+    )
+    assert completed.status_code == 204
+    assert commands == [(GROUP, "item-b", position)]
+    assert len(references) == 1
+    assert dashboard_music._playback.alexa_queue_id == references[0]["queueId"]
 
 
 def test_native_handoff_reads_ma_queue_and_answers_alexa(

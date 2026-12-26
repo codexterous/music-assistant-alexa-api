@@ -125,6 +125,15 @@ def queue_finished() -> dict[str, Any]:
     return _event(AUDIO_QUEUE, "GetNextItem.Response", {"isQueueFinished": True})
 
 
+def continued_item(playback: Playback) -> dict[str, Any]:
+    """Return the current track's replacement stream in Alexa's active queue."""
+    return _event(
+        AUDIO_QUEUE,
+        "GetNextItem.Response",
+        {"isQueueFinished": False, "item": playback.item(playback.start_index)},
+    )
+
+
 def user_id(payload: Mapping[str, object]) -> str:
     """Get the Alexa account identifier signed into a native Music request."""
     user = obj(obj(payload.get("requestContext")).get("user")).get("id")

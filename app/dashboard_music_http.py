@@ -16,21 +16,45 @@ music_skill = Blueprint("dashboard_music", __name__)
 _request_verifier = RequestVerifier()
 
 
+def _authorized_home_assistant() -> bool:
+    """Restrict the local playback channel to the configured HA application."""
+    token = dashboard_music._option("dashboard_music_report_token")
+    auth = request.authorization
+    return bool(
+        dashboard_music.enabled()
+        and len(token) >= 32
+        and token.isascii()
+        and auth
+        and auth.type == "bearer"
+        and auth.token
+        and auth.token.isascii()
+        and compare_digest(auth.token, token)
+    )
+
+
+@music_skill.post("/dashboard-music/seek")
+def seek_group() -> Response | tuple[Response, int]:
+    """Reserve a native seek or wait for its signed callback on the LAN."""
+    if not _authorized_home_assistant():
+        return Response(status=403)
+    request.max_content_length = 2048
+    body = request.get_json(silent=True)
+    if not isinstance(body, dict):
+        return Response(status=400)
+    token = body.get("wait_for")
+    if isinstance(token, str):
+        return Response(status=dashboard_music.wait_for_seek(token))
+
+    status, reservation = dashboard_music.reserve_seek(body)
+    if status != 202:
+        return Response(status=status)
+    return jsonify({"reservation": reservation}), status
+
+
 @music_skill.post("/dashboard-music/playback-state")
 def report_playback() -> Response:
     """Accept playback observations from the local Home Assistant automation."""
-    token = dashboard_music._option("dashboard_music_report_token")
-    auth = request.authorization
-    if (
-        not dashboard_music.enabled()
-        or len(token) < 32
-        or not token.isascii()
-        or not auth
-        or auth.type != "bearer"
-        or not auth.token
-        or not auth.token.isascii()
-        or not compare_digest(auth.token, token)
-    ):
+    if not _authorized_home_assistant():
         return Response(status=403)
 
     request.max_content_length = 2048
