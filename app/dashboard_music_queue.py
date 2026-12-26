@@ -67,6 +67,12 @@ class Playback:
     start_index: int
     expires_at: float
     stream_session: str = ""
+    queue_id: str = ""
+
+    @property
+    def alexa_queue_id(self) -> str:
+        """Identify one Alexa playback of reusable content."""
+        return self.queue_id or self.content_id
 
     def item(self, index: int) -> dict[str, object]:
         """Describe a track at its position in this playback snapshot."""
@@ -112,6 +118,11 @@ def error(error_type: str, message: str) -> dict[str, Any]:
     return _event(
         "Alexa.Media", "ErrorResponse", {"type": error_type, "message": message}
     )
+
+
+def queue_finished() -> dict[str, Any]:
+    """Tell Alexa that no more items are available for this playback."""
+    return _event(AUDIO_QUEUE, "GetNextItem.Response", {"isQueueFinished": True})
 
 
 def user_id(payload: Mapping[str, object]) -> str:
@@ -189,7 +200,7 @@ def handle_playback(
             {
                 "playbackMethod": {
                     "type": "ALEXA_AUDIO_PLAYER_QUEUE",
-                    "id": playback.content_id,
+                    "id": playback.alexa_queue_id,
                     "controls": [],
                     "rules": {"feedback": {"type": "PREFERENCE", "enabled": False}},
                     "firstItem": playback.item(playback.start_index),
@@ -218,6 +229,13 @@ def handle_playback(
         reference = obj(reference.get("value"))
     if reference.get("contentId") != playback.content_id:
         return error("ITEM_NOT_FOUND", "The current track is outside this queue.")
+    # A seek can reuse the content ID in playback history, but creates a new
+    # Alexa queue. A callback from the old playback must not advance the new one.
+    reference_queue = reference.get("queueId")
+    if reference_queue != playback.alexa_queue_id and (
+        reference_queue or playback.queue_id
+    ):
+        return error("ITEM_NOT_FOUND", "The Alexa queue was replaced.")
     item_id = reference.get("id")
     index = next(
         (i for i, track in enumerate(playback.tracks) if track.item_id == item_id), None
@@ -235,9 +253,7 @@ def handle_playback(
     if name == "GetNextItem":
         next_index = index + 1
         if next_index == len(playback.tracks):
-            return _event(
-                AUDIO_QUEUE, "GetNextItem.Response", {"isQueueFinished": True}
-            )
+            return queue_finished()
         return _event(
             AUDIO_QUEUE,
             "GetNextItem.Response",

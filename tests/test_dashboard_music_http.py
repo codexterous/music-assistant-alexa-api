@@ -52,6 +52,9 @@ def _configure(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard_music, "_playback", None)
     monkeypatch.setattr(dashboard_music, "_owner", "")
     monkeypatch.setattr(dashboard_music, "_search_deadline", 0)
+    monkeypatch.setattr(dashboard_music, "_launch_started_at", 0.0, raising=False)
+    monkeypatch.setattr(dashboard_music, "_stopped_queue", None, raising=False)
+    monkeypatch.setattr(dashboard_music, "_latest_stop_at", 0.0, raising=False)
 
 
 def _push(player_id: str = GROUP, launch: bool = True) -> dict[str, object]:
@@ -301,6 +304,7 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
     if not late:
         # A tablet seek keeps the queue item but MA gives it a new session.
         # This push needs the normal launch because Alexa has no group seek API.
+        previous_content = content_id
         seek = {
             **_push(),
             "streamUrl": START.replace("/session/", "/seek/").replace(
@@ -310,10 +314,78 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
         }
         assert client.post(PUSH_PATH, auth=AUTH, json=seek).status_code == 200
         assert starts == 2
+        assert content_id == previous_content
+        stale_next = _directive(
+            "Alexa.Audio.PlayQueue",
+            "GetNextItem",
+            {"currentItemReference": {**reference, "queueId": previous_content}},
+        )
+        assert (
+            client.post(SKILL_PATH, json=stale_next).json["payload"]["type"]
+            == "ITEM_NOT_FOUND"
+        )
         item = first_items[-1]
         assert item["durationInMilliseconds"] == 42_000
         assert "/seek/" in item["stream"]["uri"]
         assert item["stream"]["offsetInMilliseconds"] == 0
+
+
+def test_explicit_stop_retires_the_native_queue(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    An authenticated Stop closes the Alexa queue without launching or issuing
+    another command. Alexa may still ask for prefetched items, so terminate
+    that queue normally instead of returning audio from an ended MA session.
+    An old Stop cannot cancel a new launch with a later timestamp.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_MUSIC_REPORT_TOKEN", "r" * 48)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(dashboard_music, "_initiated", Event())
+    monkeypatch.setattr(_request_verifier, "verify", lambda *_args: None)
+    content_id: str = ""
+
+    def dispatch() -> None:
+        """Claim the staged queue and initiate it on the native group."""
+        nonlocal content_id
+        search = client.post(SKILL_PATH, json=_search()).json
+        content_id = search["payload"]["content"]["id"]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        assert (
+            "playbackMethod" in client.post(SKILL_PATH, json=initiate).json["payload"]
+        )
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    path = "/dashboard-music/playback-state"
+    headers = {"Authorization": "Bearer " + "r" * 48}
+    with freeze_time("2026-12-26T19:00:00Z", real_asyncio=True) as clock:
+        assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+        clock.tick(timedelta(seconds=3))
+        stop = {"state": "stopped", "observed_at": datetime.now().timestamp()}
+        assert client.post(path, headers=headers, json=stop).status_code == 204
+        prefetch = _directive(
+            "Alexa.Audio.PlayQueue",
+            "GetNextItem",
+            {
+                "currentItemReference": {
+                    "contentId": content_id,
+                    "queueId": content_id,
+                    "id": "item-b",
+                }
+            },
+        )
+        assert client.post(SKILL_PATH, json=prefetch).json["payload"] == {
+            "isQueueFinished": True
+        }
+        assert dashboard_music._playback is None
+
+        clock.tick(timedelta(seconds=1))
+        assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+        assert client.post(path, headers=headers, json=stop).status_code == 409
+        assert dashboard_music._playback is not None
 
 
 def test_ambiguous_webhook_failure_discards_the_pending_launch(

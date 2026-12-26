@@ -28,6 +28,7 @@ from dashboard_music_queue import (
     handle_playback,
     is_handoff,
     obj,
+    queue_finished,
     resolved,
     user_id,
 )
@@ -68,6 +69,10 @@ _search_deadline = 0.0
 _owner = ""
 _initiated_at = 0.0
 _observation: tuple[float, str, int] | None = None
+_launch_started_at = 0.0
+_latest_stop_at = 0.0
+# Remember one retired queue only to end its late prefetches cleanly.
+_stopped_queue: tuple[str, str, str, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +190,39 @@ def playback_observation() -> dict[str, object]:
             "observedAt": observed_at,
             "ageSeconds": max(0.0, time() - observed_at),
         }
+
+
+def stop_playback(observed_at: object) -> bool:
+    """Retire playback after a confirmed Stop or an idle MA queue."""
+    global _playback, _search_deadline, _observation, _stopped_queue, _latest_stop_at
+    now = time()
+    if (
+        type(observed_at) not in (int, float)
+        or not isfinite(observed_at)
+        or not now - 30 <= observed_at <= now + 2
+    ):
+        return False
+
+    with _state_lock:
+        playback = _playback
+        # Alexa history can arrive after another seek or launch. A Stop from
+        # before this session must not cancel the newer request.
+        if playback is None or observed_at < max(_launch_started_at, _initiated_at):
+            return False
+
+        _latest_stop_at = observed_at
+        _stopped_queue = (
+            playback.content_id,
+            playback.alexa_queue_id,
+            _owner,
+            playback.expires_at,
+        )
+        _playback = None
+        _search_deadline = 0.0
+        _observation = None
+        # Wake an in-flight launch so MA learns the start was cancelled.
+        _initiated.set()
+        return True
 
 
 def _https(url: object) -> str:
@@ -472,6 +510,8 @@ def launch(
 ) -> bool:
     """Stage the queue, then accept the start only after Alexa requests audio."""
     global _playback, _search_deadline, _owner, _initiated_at, _observation
+    global _launch_started_at
+    started_at = time()
     deadline = monotonic() + START_BUDGET_SECONDS
     with _launch_lock:
         adopted = _accept_skip_push(payload, stream_url)
@@ -493,7 +533,27 @@ def launch(
             return False
 
         with _state_lock:
+            if started_at < _latest_stop_at:
+                return False
+            before = _playback
+            elapsed_ms = payload.get("elapsedMs")
+            if (
+                before is not None
+                and before.tracks[before.start_index].item_id
+                == playback.tracks[playback.start_index].item_id
+                and type(elapsed_ms) is int
+                and elapsed_ms > 0
+            ):
+                # Amazon receives a content ID in its playback history. Keep
+                # it stable when a seek restarts the same track, while issuing
+                # a new queue ID to fence off callbacks from the old stream.
+                playback = replace(
+                    playback,
+                    content_id=before.content_id,
+                    queue_id=playback.content_id,
+                )
             _playback = playback
+            _launch_started_at = started_at
             _search_deadline = deadline
             _owner = ""
             _initiated_at = 0.0
@@ -508,6 +568,8 @@ def launch(
 
         _initiated.wait(timeout=max(0, deadline - monotonic()))
         with _state_lock:
+            if _playback is not playback:
+                return False
             if _initiated.is_set():
                 return True
 
@@ -524,16 +586,26 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
     payload = obj(directive.get("payload"))
     header = obj(directive.get("header"))
     user = user_id(payload)
-    is_search = (header.get("namespace"), header.get("name")) == (
-        SEARCH,
-        "GetPlayableContent",
-    )
+    operation = header.get("namespace"), header.get("name")
     with _state_lock:
+        stopped = _stopped_queue
+        if stopped and operation == (AUDIO_QUEUE, "GetNextItem"):
+            content_id, queue_id, owner, expires_at = stopped
+            reference = obj(payload.get("currentItemReference"))
+            if (
+                user
+                and user == owner
+                and monotonic() < expires_at
+                and reference.get("contentId") == content_id
+                and reference.get("queueId", content_id) == queue_id
+            ):
+                return queue_finished()
+
         playback = _playback
         if playback is None or not user or monotonic() >= playback.expires_at:
             return error("CONTENT_NOT_FOUND", "There is no active dashboard queue.")
 
-        if is_search:
+        if operation == (SEARCH, "GetPlayableContent"):
             phrase = _option("dashboard_music_handoff_phrase")
             entity = _option("dashboard_music_handoff_entity")
             if (

@@ -38,6 +38,10 @@ def report_playback() -> Response:
     if not isinstance(report, dict):
         return Response(status=400)
 
+    if report.get("state") == "stopped":
+        stopped = dashboard_music.stop_playback(report.get("observed_at"))
+        return Response(status=204 if stopped else 409)
+
     dashboard_music.observe_playback(report)
     return Response(status=204)
 
