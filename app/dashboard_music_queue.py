@@ -25,6 +25,12 @@ class Track:
     artwork_url: str
     duration_ms: int
     artists: tuple[str, ...]
+    replacement_id: str = ""
+
+    @property
+    def alexa_item_id(self) -> str:
+        """Identify this item in Alexa while preserving MA's queue item ID."""
+        return self.replacement_id or self.item_id
 
     def queue_item(
         self, stream_session: str, index: int, count: int, expires: datetime
@@ -37,7 +43,7 @@ class Track:
             "art": _art(self.artwork_url),
         }
         return {
-            "id": self.item_id,
+            "id": self.alexa_item_id,
             "playbackInfo": {"type": "DEFAULT"},
             "metadata": metadata,
             "durationInMilliseconds": self.duration_ms,
@@ -73,6 +79,17 @@ class Playback:
     def alexa_queue_id(self) -> str:
         """Identify one Alexa playback of reusable content."""
         return self.queue_id or self.content_id
+
+    def index_for_item(self, reference: object) -> int | None:
+        """Find the track identified by Alexa's item reference."""
+        return next(
+            (
+                index
+                for index, track in enumerate(self.tracks)
+                if track.alexa_item_id == reference
+            ),
+            None,
+        )
 
     def item(self, index: int) -> dict[str, object]:
         """Describe a track at its position in this playback snapshot."""
@@ -245,10 +262,7 @@ def handle_playback(
         reference_queue or playback.queue_id
     ):
         return error("ITEM_NOT_FOUND", "The Alexa queue was replaced.")
-    item_id = reference.get("id")
-    index = next(
-        (i for i, track in enumerate(playback.tracks) if track.item_id == item_id), None
-    )
+    index = playback.index_for_item(reference.get("id"))
     if index is None:
         return error("ITEM_NOT_FOUND", "The current track is outside this queue.")
 

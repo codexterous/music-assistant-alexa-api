@@ -96,6 +96,7 @@ class SkipRequest:
     before: Playback
     item_id: str
     deadline: float
+    replacement_id: str = ""
 
 
 _skip_request: SkipRequest | None = None
@@ -575,14 +576,20 @@ def _accept_skip_push(payload: Mapping[str, object], stream_url: str) -> bool | 
 
         # Preserve the Alexa queue and its metadata. MA rotated the stream
         # session, so every item URL and stream ID in that queue needs updating.
-        tracks = tuple(
+        tracks = [
             replace(track, audio_url=_item_url(track.item_id, stream_url, path))
             for track in request.before.tracks
-        )
+        ]
         index = next(i for i, track in enumerate(tracks) if track.item_id == path[3])
+        if request.replacement_id:
+            # Alexa received GetNextItem and expects a distinct queue item.
+            # The old stream is gone, but the underlying MA track is the same.
+            tracks[index] = replace(
+                tracks[index], replacement_id=request.replacement_id
+            )
         _playback = replace(
             request.before,
-            tracks=tracks,
+            tracks=tuple(tracks),
             start_index=index,
             stream_session=path[1],
             expires_at=now + SNAPSHOT_LIFETIME,
@@ -602,7 +609,12 @@ def _voice_next(
     """Ask MA to replace the stream in response to a signed Next callback."""
     global _skip_request
     started = monotonic()
-    request = SkipRequest(before, item_id, started + SKIP_BUDGET_SECONDS)
+    request = SkipRequest(
+        before,
+        item_id,
+        started + SKIP_BUDGET_SECONDS,
+        replacement_id=uuid4().hex if seek_position is not None else "",
+    )
     with _state_lock:
         if (
             _playback is not before
@@ -658,6 +670,15 @@ def _voice_next(
         return handle_playback(directive, after)
 
 
+def _seek_reply(message_id: object, playback: Playback) -> dict[str, Any] | None:
+    """Replay an Alexa retry while the corresponding replacement remains current."""
+    if isinstance(message_id, str) and (previous := _seek_callbacks.get(message_id)):
+        if previous.result_session == playback.stream_session and previous.result:
+            return previous.result
+        return error("INTERNAL_ERROR", "This seek is pending or was superseded.")
+    return None
+
+
 def _seek_next(
     directive: Mapping[str, object], playback: Playback
 ) -> dict[str, Any] | None:
@@ -666,18 +687,14 @@ def _seek_next(
     reference = obj(obj(directive.get("payload")).get("currentItemReference"))
     track = playback.tracks[playback.start_index]
     with _state_lock:
-        if isinstance(message_id, str) and (
-            previous := _seek_callbacks.get(message_id)
-        ):
-            if previous.result_session == playback.stream_session and previous.result:
-                return previous.result
-            return error("INTERNAL_ERROR", "This seek is pending or was superseded.")
+        if (reply := _seek_reply(message_id, playback)) is not None:
+            return reply
 
         seek = _seek_request
         if (
             seek is None
             or seek.before is not playback
-            or reference.get("id") != track.item_id
+            or reference.get("id") != track.alexa_item_id
         ):
             return None
         if monotonic() >= seek.deadline:
@@ -789,6 +806,9 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
     header = obj(directive.get("header"))
     user = user_id(payload)
     operation = header.get("namespace"), header.get("name")
+    explicit_next = operation == (AUDIO_QUEUE, "GetNextItem") and (
+        payload.get("isUserInitiated") is True
+    )
     with _state_lock:
         retired = _retired_queue
         if retired and operation == (AUDIO_QUEUE, "GetNextItem"):
@@ -828,6 +848,11 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
         if _owner != user:
             return error("CONTENT_NOT_FOUND", "There is no active dashboard queue.")
 
+        # Alexa retries a seek using the pre-seek item ID. Check for a retry
+        # before validating that reference against the replacement item.
+        if explicit_next and (reply := _seek_reply(header.get("messageId"), playback)):
+            return reply
+
         if (header.get("namespace"), header.get("name")) == (
             PLAYBACK,
             "Initiate",
@@ -854,17 +879,15 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             return response
 
     answer = handle_playback(directive, playback)
-    item_id = obj(obj(answer.get("payload")).get("item")).get("id")
-    if (
-        (header.get("namespace"), header.get("name")) == (AUDIO_QUEUE, "GetNextItem")
-        and payload.get("isUserInitiated") is True
-        and isinstance(item_id, str)
-        and item_id != playback.tracks[playback.start_index].item_id
-    ):
+    if explicit_next:
+        item_id = obj(obj(answer.get("payload")).get("item")).get("id")
+        index = playback.index_for_item(item_id)
+        if index is None or index == playback.start_index:
+            return answer
         seek_answer = _seek_next(directive, playback)
         return (
             seek_answer
             if seek_answer is not None
-            else _voice_next(directive, playback, item_id)
+            else _voice_next(directive, playback, playback.tracks[index].item_id)
         )
     return answer

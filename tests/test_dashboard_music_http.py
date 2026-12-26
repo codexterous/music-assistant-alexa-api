@@ -108,9 +108,10 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     client: FlaskClient, monkeypatch: MonkeyPatch, position: int
 ) -> None:
     """
-    An authorized HA seek waits for an explicit signed Next for the same item.
-    Prefetch still gets its ordinary successor. The seek keeps the current item
-    and queue and sends exactly one MA command, even when Alexa retries.
+    An authorized HA seek waits for an explicit signed Next. The replacement
+    has a distinct Alexa item ID but plays the same MA track in the same queue.
+    Alexa retries receive that same replacement, and it can still prefetch
+    its ordinary successor by referencing the new ID.
     """
     _configure(monkeypatch)
     monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
@@ -168,11 +169,22 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
         "Alexa.Audio.PlayQueue", "GetNextItem", {**ref, "isUserInitiated": True}
     )
     callback["header"]["messageId"] = "same-signed-request"
-    for _ in range(2):
-        response = client.post(SKILL_PATH, json=callback).json["payload"]
-        assert response["item"]["id"] == "item-b"
-        assert response["item"]["stream"]["offsetInMilliseconds"] == 0
-        assert "/seek-session/" in response["item"]["stream"]["uri"]
+    replacement = client.post(SKILL_PATH, json=callback).json["payload"]["item"]
+    assert replacement["id"] != references[0]["id"]
+    assert replacement["metadata"]["name"]["display"] == seek["title"]
+    assert replacement["stream"]["offsetInMilliseconds"] == 0
+    assert "/seek-session/" in replacement["stream"]["uri"]
+    retry = client.post(SKILL_PATH, json=callback).json["payload"]["item"]
+    assert retry == replacement
+    assert client.post(SKILL_PATH, json=prefetch).json["payload"]["type"] == (
+        "ITEM_NOT_FOUND"
+    )
+
+    ref = {"currentItemReference": {**references[0], "id": replacement["id"]}}
+    prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", ref)
+    assert (
+        client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"] == "item-c"
+    )
 
     completed = client.post(
         seek_path, headers=auth, json={"wait_for": reservation.json["reservation"]}
