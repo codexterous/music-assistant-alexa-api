@@ -167,4 +167,21 @@ launch routine. If MA takes too long to prepare the replacement, the callback
 returns an error and rejects the late push. Alexa's automatic prefetch can
 still time out while Soloist is occupied with the current track.
 
+### Position after a dashboard seek
+
+Music Assistant restarts the audio stream at the requested track position.
+Alexa's Show progress bar measures time from the start of that replacement
+stream, while the item metadata still gives the full song duration. Charlotte
+shows Music Assistant's track position. For example, after seeking to 1:00 of
+a 6:22 song, an Echo Show can start its display at 0:00 of 6:22 while the audio
+plays from 1:00.
+
+Alexa's stream offset instructs the player where to start reading the stream.
+It cannot set the displayed position independently. Adding the Music Assistant
+seek time to that field would seek again within audio that already starts at
+the requested point. A native track-relative clock would require a seekable
+stream for the full track.
+
+[Alexa stream and item fields](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-components-reference.html)
+
 [Amazon Music Skill API](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-reference-overview.html)

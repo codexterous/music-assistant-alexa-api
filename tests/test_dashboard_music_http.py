@@ -216,7 +216,9 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
     requested item. The MA push should feed the existing Alexa player, and a
     repeated callback for the same source item must not advance it again.
     A late push must fail without launching audio. After a successful skip,
-    a dashboard seek in the new track can still start its own MA session.
+    a dashboard seek in the new track can start its own MA session. The
+    response keeps the full track duration and leaves the stream offset at
+    zero because MA serves the new stream from the requested position.
     """
     _configure(monkeypatch)
     monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
@@ -227,6 +229,7 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
     monkeypatch.setattr(_request_verifier, "verify", lambda *_args: None)
     content_id = ""
     starts = 0
+    first_items: list[dict[str, object]] = []
     replacements: list[str] = []
 
     def dispatch() -> None:
@@ -238,9 +241,10 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
         initiate = _directive(
             "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
         )
-        assert (
-            "playbackMethod" in client.post(SKILL_PATH, json=initiate).json["payload"]
-        )
+        playback = client.post(SKILL_PATH, json=initiate).json["payload"][
+            "playbackMethod"
+        ]
+        first_items.append(playback["firstItem"])
 
     async def play_replacement(queue_id: str, item_id: str) -> None:
         """Stand in for MA's new stream push after it releases its old session."""
@@ -306,6 +310,10 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
         }
         assert client.post(PUSH_PATH, auth=AUTH, json=seek).status_code == 200
         assert starts == 2
+        item = first_items[-1]
+        assert item["durationInMilliseconds"] == 42_000
+        assert "/seek/" in item["stream"]["uri"]
+        assert item["stream"]["offsetInMilliseconds"] == 0
 
 
 def test_ambiguous_webhook_failure_discards_the_pending_launch(

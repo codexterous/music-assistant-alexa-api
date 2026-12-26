@@ -49,6 +49,9 @@ class Track:
             "stream": {
                 "id": f"{stream_session}-{self.item_id}",
                 "uri": self.audio_url,
+                # MA already starts the sound at the requested track position.
+                # Alexa's offset seeks within that stream, so using MA's
+                # elapsed time here would apply the seek again.
                 "offsetInMilliseconds": 0,
                 "validUntil": expires.strftime("%Y-%m-%dT%H:%M:%SZ"),
             },
