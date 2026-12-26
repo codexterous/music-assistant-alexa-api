@@ -189,11 +189,12 @@ seek time to that field would seek again within audio that already starts at
 the requested point. A native track-relative clock would require a seekable
 stream for the full track.
 
-A same-item seek to a nonzero position reuses the content ID returned to
-Alexa, while every replacement playback has its own queue ID. This avoids
-advertising the same track as new content and rejects next-item callbacks
-from the previous queue. Alexa controls which entries it displays in
-Recently Played.
+A same-item seek reuses the content ID returned to Alexa, including a seek
+to the beginning. Every replacement playback has its own queue ID and asks
+Alexa to deactivate the previous queue for that account. Late prefetch for
+the old queue gets an end-of-queue response. The stable content ID describes
+the same song, but Alexa can still show each playback start in Recently
+Played.
 
 [Alexa stream and item fields](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-components-reference.html)
 

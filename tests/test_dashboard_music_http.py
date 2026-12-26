@@ -53,7 +53,7 @@ def _configure(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard_music, "_owner", "")
     monkeypatch.setattr(dashboard_music, "_search_deadline", 0)
     monkeypatch.setattr(dashboard_music, "_launch_started_at", 0.0, raising=False)
-    monkeypatch.setattr(dashboard_music, "_stopped_queue", None, raising=False)
+    monkeypatch.setattr(dashboard_music, "_retired_queue", None)
     monkeypatch.setattr(dashboard_music, "_latest_stop_at", 0.0, raising=False)
 
 
@@ -222,6 +222,8 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
     a dashboard seek in the new track can start its own MA session. The
     response keeps the full track duration and leaves the stream offset at
     zero because MA serves the new stream from the requested position.
+    A seek to the start retains the history identity too. Alexa gets the old
+    queue ID to retire so it can replace the controls and stop stale prefetch.
     """
     _configure(monkeypatch)
     monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
@@ -233,6 +235,7 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
     content_id = ""
     starts = 0
     first_items: list[dict[str, object]] = []
+    playback_methods: list[dict[str, object]] = []
     replacements: list[str] = []
 
     def dispatch() -> None:
@@ -247,6 +250,7 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
         playback = client.post(SKILL_PATH, json=initiate).json["payload"][
             "playbackMethod"
         ]
+        playback_methods.append(playback)
         first_items.append(playback["firstItem"])
 
     async def play_replacement(queue_id: str, item_id: str) -> None:
@@ -320,14 +324,24 @@ def test_voice_next_serves_the_new_ma_session_without_relaunching(
             "GetNextItem",
             {"currentItemReference": {**reference, "queueId": previous_content}},
         )
-        assert (
-            client.post(SKILL_PATH, json=stale_next).json["payload"]["type"]
-            == "ITEM_NOT_FOUND"
-        )
+        assert client.post(SKILL_PATH, json=stale_next).json["payload"] == {
+            "isQueueFinished": True
+        }
+        assert playback_methods[-1]["queueIdsToDeactivate"] == [previous_content]
+        previous_queue = playback_methods[-1]["id"]
         item = first_items[-1]
         assert item["durationInMilliseconds"] == 42_000
         assert "/seek/" in item["stream"]["uri"]
         assert item["stream"]["offsetInMilliseconds"] == 0
+
+        seek["streamUrl"] = seek["streamUrl"].replace("/seek/", "/seek-to-start/")
+        seek["elapsedMs"] = 0
+        assert client.post(PUSH_PATH, auth=AUTH, json=seek).status_code == 200
+        assert starts == 3
+        assert content_id == previous_content
+        assert playback_methods[-1]["id"] != previous_queue
+        assert playback_methods[-1]["queueIdsToDeactivate"] == [previous_queue]
+        assert "/seek-to-start/" in first_items[-1]["stream"]["uri"]
 
 
 def test_explicit_stop_retires_the_native_queue(
@@ -560,7 +574,7 @@ def test_get_item_renews_the_same_active_queue_item(
         assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
         assert (
             client.post(SKILL_PATH, json=_search()).json["payload"]["content"]["id"]
-            != content_id
+            == content_id
         )
         assert (
             client.post(SKILL_PATH, json=request).json["payload"]["type"]

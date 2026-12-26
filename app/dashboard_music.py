@@ -71,8 +71,21 @@ _initiated_at = 0.0
 _observation: tuple[float, str, int] | None = None
 _launch_started_at = 0.0
 _latest_stop_at = 0.0
-# Remember one retired queue only to end its late prefetches cleanly.
-_stopped_queue: tuple[str, str, str, float] | None = None
+
+
+@dataclass(frozen=True)
+class RetiredQueue:
+    """Identify the previous Alexa queue without retaining its audio URLs."""
+
+    playback_id: str
+    content_id: str
+    owner: str
+    expires_at: float
+    replaced: bool
+
+
+# Keep one retired queue so its late prefetches reach a normal end-of-queue.
+_retired_queue: RetiredQueue | None = None
 
 
 @dataclass(frozen=True)
@@ -192,9 +205,21 @@ def playback_observation() -> dict[str, object]:
         }
 
 
+def _retire(playback: Playback, replaced: bool) -> None:
+    """Record the retired identity while the caller holds the playback lock."""
+    global _retired_queue
+    _retired_queue = RetiredQueue(
+        playback.alexa_queue_id,
+        playback.content_id,
+        _owner,
+        playback.expires_at,
+        replaced,
+    )
+
+
 def stop_playback(observed_at: object) -> bool:
     """Retire playback after a confirmed Stop or an idle MA queue."""
-    global _playback, _search_deadline, _observation, _stopped_queue, _latest_stop_at
+    global _playback, _search_deadline, _observation, _latest_stop_at
     now = time()
     if (
         type(observed_at) not in (int, float)
@@ -211,12 +236,7 @@ def stop_playback(observed_at: object) -> bool:
             return False
 
         _latest_stop_at = observed_at
-        _stopped_queue = (
-            playback.content_id,
-            playback.alexa_queue_id,
-            _owner,
-            playback.expires_at,
-        )
+        _retire(playback, replaced=False)
         _playback = None
         _search_deadline = 0.0
         _observation = None
@@ -536,17 +556,17 @@ def launch(
             if started_at < _latest_stop_at:
                 return False
             before = _playback
-            elapsed_ms = payload.get("elapsedMs")
+            if before is not None:
+                _retire(before, replaced=True)
             if (
                 before is not None
                 and before.tracks[before.start_index].item_id
                 == playback.tracks[playback.start_index].item_id
-                and type(elapsed_ms) is int
-                and elapsed_ms > 0
             ):
                 # Amazon receives a content ID in its playback history. Keep
-                # it stable when a seek restarts the same track, while issuing
-                # a new queue ID to fence off callbacks from the old stream.
+                # it stable when the same queue item restarts, including a
+                # seek back to its beginning. The new queue ID isolates
+                # callbacks from the replacement stream.
                 playback = replace(
                     playback,
                     content_id=before.content_id,
@@ -588,16 +608,15 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
     user = user_id(payload)
     operation = header.get("namespace"), header.get("name")
     with _state_lock:
-        stopped = _stopped_queue
-        if stopped and operation == (AUDIO_QUEUE, "GetNextItem"):
-            content_id, queue_id, owner, expires_at = stopped
+        retired = _retired_queue
+        if retired and operation == (AUDIO_QUEUE, "GetNextItem"):
             reference = obj(payload.get("currentItemReference"))
             if (
                 user
-                and user == owner
-                and monotonic() < expires_at
-                and reference.get("contentId") == content_id
-                and reference.get("queueId", content_id) == queue_id
+                and user == retired.owner
+                and monotonic() < retired.expires_at
+                and reference.get("contentId") == retired.content_id
+                and reference.get("queueId", retired.content_id) == retired.playback_id
             ):
                 return queue_finished()
 
@@ -634,6 +653,16 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             if not _initiated.is_set() and monotonic() >= _search_deadline:
                 return error("CONTENT_NOT_FOUND", "The dashboard launch expired.")
             response = handle_playback(directive, playback)
+            if (
+                retired
+                and retired.replaced
+                and retired.owner == user
+                and retired.playback_id != playback.alexa_queue_id
+                and monotonic() < retired.expires_at
+            ):
+                response["payload"]["playbackMethod"]["queueIdsToDeactivate"] = [
+                    retired.playback_id
+                ]
             if not _initiated.is_set():
                 _initiated_at = time()
             _initiated.set()
