@@ -69,6 +69,27 @@ Set these values in the pilot's Configuration tab.
 | `dashboard_music_handoff_phrase` | Optional spoken launch alias in the skill catalog |
 | `dashboard_music_handoff_entity` | Optional catalog entity ID of that alias |
 | `dashboard_music_webhook_id` | Random secret of at least 32 URL-safe characters shared with the local HA automation |
+| `dashboard_music_link_secret` | Dedicated random OAuth client secret shared with the development Music skill |
+| `dashboard_music_redirects` | Space-separated exact Amazon redirect URLs for the skill vendor |
+
+### Link the Alexa playback account
+
+Developer sign-in manages skill deployment. Alexa also needs a playback account
+link for the native queue. Configure authorization code grant with client ID
+`dashboard-music`, scope `music`, HTTP Basic client authentication, a 3600-second
+access token, and linking required on enablement. Set the authorization and token
+URLs by appending `/authorize` and `/token` to the Music endpoint. Allow GET and
+POST for authorization and POST with Authorization for token exchange. Set the
+redirect allowlist from the vendor's Alexa Redirect URLs in Account Linking.
+
+Open the pilot through Home Assistant ingress and select **Get linking code**.
+In the Alexa app, link Dashboard Music with that eight-digit code within five
+minutes. Each new code replaces the previous PIN. The private key in app data
+survives restarts. A completed relink replaces it and revokes older tokens.
+The pilot holds group launches until the first token exchange to prevent an
+unlinked request falling through to another music service. A successful Search
+alone does not confirm playback. Check for Initiate and group player activity.
+Cycling development enablement can drop the account link.
 
 In Home Assistant, create a webhook-triggered automation with the same secret.
 Limit the trigger to local POST requests. The action sends a fixed command to

@@ -12,6 +12,7 @@ import music_assistant_api as ma_api
 import swagger_ui as maa_swagger
 from app_settings import initialize
 from ask_sdk_core.skill import CustomSkill
+import dashboard_link
 from dashboard_music_http import MUSIC_SKILL_PATHS, music_skill
 from endpoints import devices_bp, invocations_bp, simulator_bp, status_bp
 from env_secrets import get_env_secret
@@ -43,7 +44,11 @@ class _CallbackLogFilter(logging.Filter):
     def filter(self, record):
         if isinstance(record.args, tuple):
             record.args = tuple(
-                re.sub(r"(/setup/oauth/callback)\?[^\s]*", r"\1", item)
+                re.sub(
+                    r"(/setup/oauth/callback|/dashboard-music/authorize)\?[^\s]*",
+                    r"\1",
+                    item,
+                )
                 if isinstance(item, str)
                 else item
                 for item in record.args
@@ -321,6 +326,10 @@ def _check_app_basic_auth():
         return None  # one-time state validation; connection completes in the UI browser
     if ingress_enabled() and ui_path(request.path):
         return Response("Open this page through Home Assistant ingress", 403)
+    # These two handlers enforce the one-time PIN and Alexa's dedicated client
+    # credentials. The private code generator remains behind trusted ingress.
+    if request.endpoint in ("dashboard_link.authorize", "dashboard_link.token"):
+        return None
     # Allow the scoped artwork proxy to be called without app-level auth.
     if (
         _imageproxy_enabled()
@@ -455,6 +464,8 @@ def _record_incoming_intent(response):
 
 # Deployment jobs share this single-worker application with playback requests.
 register_setup(app)
+app.register_blueprint(dashboard_link.link)
+app.jinja_env.globals["dashboard_link_configured"] = dashboard_link.configured
 app.config["INTENT_LOGS"] = []
 app.config["INTENT_LOGS_MAXLEN"] = 500
 

@@ -1,7 +1,11 @@
 """Receive Amazon-signed Music Skill directives on the private pilot endpoint."""
 
+from uuid import uuid4
+
 from ask_sdk_webservice_support.verifier import RequestVerifier, VerificationException
 import dashboard_music
+import dashboard_link
+from dashboard_music_queue import obj
 from flask import Blueprint, Response, jsonify, request
 
 # The proxy can strip its mount prefix. Both exact paths belong to the native
@@ -29,6 +33,29 @@ def _handle_signed_directive() -> Response:
     directive = request.get_json(silent=True)
     if not isinstance(directive, dict):
         return Response("Invalid Alexa Music directive.", status=400)
+    if dashboard_link.required():
+        if not dashboard_link.configured():
+            return Response("Dashboard Music linking is incomplete.", status=503)
+        # Amazon signs the envelope. The user token independently authorizes
+        # the owner of this pilot, including on requests for prefetched tracks.
+        payload = obj(directive.get("payload"))
+        user = obj(obj(payload.get("requestContext")).get("user"))
+        problem = dashboard_link.credential_error(user.get("accessToken"))
+        if problem:
+            return jsonify(
+                {
+                    "header": {
+                        "namespace": "Alexa",
+                        "name": "ErrorResponse",
+                        "messageId": str(uuid4()),
+                        "payloadVersion": "3.0",
+                    },
+                    "payload": {
+                        "type": problem,
+                        "message": "Link Dashboard Music in Alexa.",
+                    },
+                }
+            )
     return jsonify(dashboard_music.handle_directive(directive))
 
 
