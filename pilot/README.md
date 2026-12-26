@@ -38,7 +38,14 @@ Set `dashboard_music_fixture_base` in the installed app's Configuration tab.
 A new repository URL gives the app a different Supervisor identity. Take a
 partial backup of the running pilot and plan the settings handover before
 starting this one. Only one app can use the host's port 5000. Check the new
-app's health and a single Echo after the handover. The development Music Skill manifest uses
+app's health and a single Echo after the handover.
+
+For a repository migration, stage `app-settings.json`, `device_players.json`,
+`skill-deployment.json`, and `skill-access.json` from an app-only backup in the
+new app's protected configuration directory. Create the `ready` marker after
+verifying all four files. Startup imports the snapshot into the app's private
+data directory before it binds a port. Keep the staged copy private. Remove it
+after verifying the import and the existing Echo playback. The development Music Skill manifest uses
 `POST /ma-alexa-skill/dashboard-music` and keeps its own skill ID. Test the
 phrase **speaker check** on Whole Home and check sync, per-track artwork and
 elapsed time, and touch and voice controls on the member Shows. Enable the
