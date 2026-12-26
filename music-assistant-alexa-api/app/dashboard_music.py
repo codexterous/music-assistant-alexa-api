@@ -6,6 +6,7 @@ import logging
 import os
 import re
 from collections.abc import Mapping
+from dataclasses import dataclass, replace
 from math import isfinite
 from pathlib import Path
 from threading import Event, Lock
@@ -18,6 +19,7 @@ from uuid import uuid4
 
 import aiohttp
 from dashboard_music_queue import (
+    AUDIO_QUEUE,
     PLAYBACK,
     SEARCH,
     Playback,
@@ -46,6 +48,10 @@ OPTIONS_PATH = Path("/data/options.json")
 # MA gives /ma/push-url ten seconds. Leave time to return a response after
 # reading the queue, dispatching the webhook and waiting for Alexa's Initiate.
 START_BUDGET_SECONDS = 8.5
+# Leave time for Alexa to consume the new descriptor. Reject a delayed MA
+# push briefly after that window so it can't fall through to a second launch.
+SKIP_BUDGET_SECONDS = 6.0
+SKIP_LATE_PUSH_SECONDS = 15.0
 # Keep the latest MA session available for GetItem after Alexa's one-hour
 # descriptor cache expires. A newer start still replaces this snapshot.
 SNAPSHOT_LIFETIME = 4 * 3600
@@ -62,6 +68,18 @@ _search_deadline = 0.0
 _owner = ""
 _initiated_at = 0.0
 _observation: tuple[float, str, int] | None = None
+
+
+@dataclass(frozen=True)
+class SkipRequest:
+    """Bind a user-requested advance to one MA replacement stream push."""
+
+    before: Playback
+    item_id: str
+    deadline: float
+
+
+_skip_request: SkipRequest | None = None
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -211,6 +229,17 @@ async def _queue_items(queue_id: str) -> list[dict[str, Any]]:
             )
 
 
+def _item_url(item_id: str, stream_url: str, stream_path: re.Match[str]) -> str:
+    """Address one queue item with the session and player from MA's push."""
+    source = urlsplit(stream_url)
+    session_id, queue_id, _, protocol_player = stream_path.groups()
+    path = (
+        source.path[: stream_path.start()]
+        + f"/single/{session_id}/{queue_id}/{quote(item_id, safe='')}/{protocol_player}"
+    )
+    return urlunsplit(source._replace(path=path))
+
+
 def _track(
     raw_item: Mapping[str, object],
     stream_url: str,
@@ -231,15 +260,7 @@ def _track(
 
     # Alexa plays items independently. Keep MA's session and protocol IDs
     # from the pushed URL and address this item through MA's /single route.
-    # Preserve the public proxy prefix, if any, and do not proxy audio here.
-    source = urlsplit(stream_url)
-    session_id, queue_id, _, protocol_player = stream_path.groups()
-    path = (
-        source.path[: stream_path.start()]
-        + f"/single/{session_id}/{queue_id}/{quote(item_id, safe='')}/{protocol_player}"
-    )
-    audio_url = urlunsplit(source._replace(path=path))
-
+    audio_url = _item_url(item_id, stream_url, stream_path)
     media = obj(raw_item.get("media_item"))
     title = media.get("name") or raw_item.get("name")
     artists = media.get("artists")
@@ -296,7 +317,9 @@ def _snapshot(
     )
     if index is None:
         raise ValueError("The requested item is absent or cannot be played as a track.")
-    return Playback(uuid4().hex, tracks, index, monotonic() + SNAPSHOT_LIFETIME)
+    return Playback(
+        uuid4().hex, tracks, index, monotonic() + SNAPSHOT_LIFETIME, path[1]
+    )
 
 
 def _dispatch() -> None:
@@ -314,6 +337,132 @@ def _dispatch() -> None:
             raise OSError("Home Assistant did not acknowledge the handoff.")
 
 
+async def _play_replacement(queue_id: str, item_id: str) -> None:
+    """Ask the current MA queue to release its stream and play a specific item."""
+    server_url = get_env_secret("MA_API_URL")
+    token = get_env_secret("MA_API_TOKEN")
+    if not server_url or not token:
+        raise ValueError("Music Assistant control API access is required.")
+
+    async with (
+        aiohttp.ClientSession() as session,
+        MusicAssistantClient(server_url, session, token=token) as client,
+    ):
+        queue = await client.send_command("player_queues/get", queue_id=queue_id)
+        if obj(queue).get("state") not in ("playing", "paused"):
+            raise ValueError("The Music Assistant queue already stopped.")
+
+        # Use Alexa's requested item, since Alexa may have played further into
+        # the snapshot than MA's reported position.
+        await client.send_command(
+            "player_queues/play_index", queue_id=queue_id, index=item_id
+        )
+
+
+def _accept_skip_push(payload: Mapping[str, object], stream_url: str) -> bool | None:
+    """Match a replacement stream push, or return None for an ordinary launch."""
+    global _playback, _search_deadline, _initiated_at, _observation
+    path = QUEUE_PATH.search(urlsplit(stream_url).path)
+    if not _https(stream_url) or path is None or path[2] != payload.get("playerId"):
+        return None
+
+    with _state_lock:
+        request = _skip_request
+        now = monotonic()
+        if (
+            request is None
+            or path[3] != request.item_id
+            or now >= request.deadline + SKIP_LATE_PUSH_SECONDS
+        ):
+            return None
+
+        if _playback is not request.before:
+            # Accept a repeat of the adopted push. A push from a superseded
+            # skip cannot replace a newer player session.
+            return (
+                _playback is not None
+                and _playback.content_id == request.before.content_id
+                and _playback.stream_session == path[1]
+            )
+        if now >= request.deadline or path[1] == request.before.stream_session:
+            return False
+
+        # Preserve the Alexa queue and its metadata. MA rotated the stream
+        # session, so every item URL and stream ID in that queue needs updating.
+        tracks = tuple(
+            replace(track, audio_url=_item_url(track.item_id, stream_url, path))
+            for track in request.before.tracks
+        )
+        index = next(i for i, track in enumerate(tracks) if track.item_id == path[3])
+        _playback = replace(
+            request.before,
+            tracks=tracks,
+            start_index=index,
+            stream_session=path[1],
+            expires_at=now + SNAPSHOT_LIFETIME,
+        )
+        _search_deadline = 0.0
+        _initiated_at = time()
+        _observation = None
+        return True
+
+
+def _voice_next(
+    directive: Mapping[str, object], before: Playback, item_id: str
+) -> dict[str, Any]:
+    """Ask MA to rotate the stream for a signed, user-requested advance."""
+    global _skip_request
+    started = monotonic()
+    request = SkipRequest(before, item_id, started + SKIP_BUDGET_SECONDS)
+    with _state_lock:
+        if (
+            _playback is not before
+            or not _initiated.is_set()
+            or (
+                _skip_request is not None
+                and _skip_request.before is before
+                and started < _skip_request.deadline + SKIP_LATE_PUSH_SECONDS
+            )
+        ):
+            return error("INTERNAL_ERROR", "The queue is already changing.")
+        _skip_request = request
+
+    async def replace_stream() -> None:
+        """Keep the MA control call within the Alexa response budget."""
+        async with asyncio.timeout(max(0, request.deadline - monotonic())):
+            await _play_replacement(_player(), item_id)
+
+    # MA pushes the new URL before acknowledging play_index. Its request must
+    # be able to enter launch() and acquire _state_lock independently.
+    try:
+        asyncio.run(replace_stream())
+    except (
+        OSError,
+        ValueError,
+        aiohttp.ClientError,
+        CannotConnect,
+        ConnectionFailed,
+        InvalidServerVersion,
+        MusicAssistantError,
+    ) as exc:
+        logger.warning("Alexa voice skip control call ended (%s)", type(exc).__name__)
+
+    with _state_lock:
+        after = _playback
+        if (
+            after is None
+            or after is before
+            or after.content_id != before.content_id
+            or after.tracks[after.start_index].item_id != item_id
+        ):
+            return error(
+                "INTERNAL_ERROR", "Music Assistant could not start the next track."
+            )
+
+        logger.info("Alexa voice skip prepared in %.2fs", monotonic() - started)
+        return handle_playback(directive, after)
+
+
 def launch(
     payload: Mapping[str, object], stream_url: str, image_url: str | None
 ) -> bool:
@@ -321,6 +470,10 @@ def launch(
     global _playback, _search_deadline, _owner, _initiated_at, _observation
     deadline = monotonic() + START_BUDGET_SECONDS
     with _launch_lock:
+        adopted = _accept_skip_push(payload, stream_url)
+        if adopted is not None:
+            return adopted
+
         try:
             playback = _snapshot(payload, stream_url, image_url)
         except (
@@ -413,4 +566,13 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             )
             return response
 
-    return handle_playback(directive, playback)
+    answer = handle_playback(directive, playback)
+    item_id = obj(obj(answer.get("payload")).get("item")).get("id")
+    if (
+        (header.get("namespace"), header.get("name")) == (AUDIO_QUEUE, "GetNextItem")
+        and payload.get("isUserInitiated") is True
+        and isinstance(item_id, str)
+        and item_id != playback.tracks[playback.start_index].item_id
+    ):
+        return _voice_next(directive, playback, item_id)
+    return answer
