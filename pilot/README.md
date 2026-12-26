@@ -18,7 +18,8 @@ as regressions.
 
 The `pilot/` recipe builds on the same pinned upstream skill image as the
 existing pilot. When adopting another upstream release, update the base
-tag and digest in both `pilot/Dockerfile` and `pilot/build.yaml`. Keep the app
+tag and digest in `pilot/Dockerfile`. Supervisor validates `build.yaml` image
+names without digests, so the pinned base belongs in the Dockerfile. Keep the app
 slug and ingress ports stable when exporting an in-place upgrade. Bump the
 pilot version before exporting a new package.
 
