@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from threading import Event
 
 import dashboard_music
 from dashboard_music_http import _request_verifier
@@ -230,6 +231,72 @@ def test_native_endpoint_requires_configuration(
     """Keep the optional native endpoint closed before a group is configured."""
     monkeypatch.setattr(dashboard_music, "_player", lambda: "")
     assert client.post(SKILL_PATH, json={}).status_code == 404
+
+
+def test_group_playback_report_tracks_a_voice_stop(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    Alexa Media Player reports a voice stop as paused. Expose its real position
+    to MA after Initiate, so the dashboard freezes at the Echo's position.
+    Ignore a delayed observation from before the launch and unrelated playback.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_MUSIC_REPORT_TOKEN", "r" * 48)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(dashboard_music, "_initiated_at", 0.0)
+    monkeypatch.setattr(dashboard_music, "_observation", None)
+    monkeypatch.setattr(dashboard_music, "_initiated", Event())
+    path = "/dashboard-music/playback-state"
+    query = "/alexa/playback-state?player_id=" + GROUP
+    headers = {"Authorization": "Bearer " + "r" * 48}
+
+    def dispatch() -> None:
+        """Claim the queue and return the initial stream to the Alexa group."""
+        search = client.post(SKILL_PATH, json=_search()).json
+        content_id = search["payload"]["content"]["id"]
+        request = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        assert "playbackMethod" in client.post(SKILL_PATH, json=request).json["payload"]
+
+    monkeypatch.setattr(_request_verifier, "verify", lambda *_args: None)
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    with freeze_time("2026-12-26T19:00:00Z", real_asyncio=True) as clock:
+        assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+        clock.tick(timedelta(seconds=8))
+        seen = datetime.now().timestamp()
+        report = {
+            "state": "paused",
+            "title": "Selected track",
+            "artist": "Artist",
+            "playlist": "House queue",
+            "position": 7.25,
+            "observed_at": seen,
+        }
+        assert client.post(path, json=report).status_code in (401, 403)
+        assert (
+            client.post(
+                path, headers=headers, json={**report, "playlist": "Other queue"}
+            ).status_code
+            == 204
+        )
+        assert (
+            client.post(
+                path, headers=headers, json={**report, "observed_at": seen - 9}
+            ).status_code
+            == 204
+        )
+        assert not client.get(query, auth=AUTH).json["current"]
+        assert client.post(path, headers=headers, json=report).status_code == 204
+        clock.tick(timedelta(seconds=1))
+        assert client.get(query, auth=AUTH).json == {
+            "current": True,
+            "activity": "PAUSED",
+            "offsetMs": 7250,
+            "observedAt": seen,
+            "ageSeconds": 1,
+        }
 
 
 def test_get_item_renews_the_same_active_queue_item(

@@ -141,4 +141,25 @@ item with Initiate. If it never arrives, the app discards the pending snapshot
 before answering Music Assistant so a late callback cannot start music.
 Verify native playback and controls on the Echoes separately from Initiate.
 
+### Report the Alexa group's playback state
+
+Music Assistant polls `/alexa/playback-state`. The native skill's queue
+callbacks can run while Alexa buffers and do not confirm playback or a voice
+stop. Use the actual group media player in Home Assistant to report those
+observations. Configure a dedicated random `dashboard_music_report_token` and
+send it as a Bearer credential to the add-on's local
+`POST /dashboard-music/playback-state` endpoint. Keep this route blocked at
+the public proxy.
+
+Send `state` (playing or paused), `title`, `artist`, `playlist`,
+`position` in seconds, and `observed_at` as the Unix timestamp that goes with
+that position. Alexa Media Player can report a voice Stop as paused. MA
+2.11 uses the same paused state and retains the resume position. The app
+accepts recent observations of the currently launched playlist and starting
+track. It cannot apply a later track's position to the starting stream.
+
+Alexa may fetch the next track while the current track is streaming. MA
+2.11.2's Spotify Soloist backend supports one source stream. That limit can
+cause Spotify prefetch and skip requests to time out.
+
 [Amazon Music Skill API](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-reference-overview.html)

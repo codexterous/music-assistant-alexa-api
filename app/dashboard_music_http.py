@@ -1,5 +1,6 @@
 """Receive Amazon-signed Music Skill directives for speaker groups."""
 
+from secrets import compare_digest
 from uuid import uuid4
 
 from ask_sdk_webservice_support.verifier import RequestVerifier, VerificationException
@@ -13,6 +14,32 @@ from flask import Blueprint, Response, jsonify, request
 MUSIC_SKILL_PATHS = ("/dashboard-music", "/ma-alexa-skill/dashboard-music")
 music_skill = Blueprint("dashboard_music", __name__)
 _request_verifier = RequestVerifier()
+
+
+@music_skill.post("/dashboard-music/playback-state")
+def report_playback() -> Response:
+    """Accept playback observations from the local Home Assistant automation."""
+    token = dashboard_music._option("dashboard_music_report_token")
+    auth = request.authorization
+    if (
+        not dashboard_music.enabled()
+        or len(token) < 32
+        or not token.isascii()
+        or not auth
+        or auth.type != "bearer"
+        or not auth.token
+        or not auth.token.isascii()
+        or not compare_digest(auth.token, token)
+    ):
+        return Response(status=403)
+
+    request.max_content_length = 2048
+    report = request.get_json(silent=True)
+    if not isinstance(report, dict):
+        return Response(status=400)
+
+    dashboard_music.observe_playback(report)
+    return Response(status=204)
 
 
 def _handle_signed_directive() -> Response:
@@ -56,7 +83,22 @@ def _handle_signed_directive() -> Response:
                     },
                 }
             )
-    return jsonify(dashboard_music.handle_directive(directive))
+    result = dashboard_music.handle_directive(directive)
+    header = obj(directive.get("header"))
+    if (header.get("namespace"), header.get("name")) == (
+        "Alexa.Audio.PlayQueue",
+        "GetNextItem",
+    ):
+        # Alexa uses one directive for both prefetch and the user's Next.
+        # Report the distinction without logging the request or its token.
+        payload = obj(directive.get("payload"))
+        answer = obj(result.get("payload"))
+        dashboard_music.logger.info(
+            "Alexa next (user requested=%s): %s",
+            payload.get("isUserInitiated") is True,
+            answer.get("type") or ("item" if "item" in answer else "end of queue"),
+        )
+    return jsonify(result)
 
 
 for path in MUSIC_SKILL_PATHS:

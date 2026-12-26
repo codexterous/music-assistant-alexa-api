@@ -6,9 +6,10 @@ import logging
 import os
 import re
 from collections.abc import Mapping
+from math import isfinite
 from pathlib import Path
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, time
 from typing import Any
 from urllib.error import URLError
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -59,6 +60,8 @@ _initiated = Event()
 _playback: Playback | None = None
 _search_deadline = 0.0
 _owner = ""
+_initiated_at = 0.0
+_observation: tuple[float, str, int] | None = None
 
 
 class _NoRedirects(HTTPRedirectHandler):
@@ -101,6 +104,69 @@ def enabled() -> bool:
 def is_target(player_id: str | None) -> bool:
     """Select the configured MA player by exact ID."""
     return bool(player_id) and player_id == _player()
+
+
+def observe_playback(report: Mapping[str, object]) -> None:
+    """Accept a fresh observation of the native group's current MA stream."""
+    global _observation
+    state = report.get("state")
+    observed_at = report.get("observed_at")
+    position = report.get("position")
+    now = time()
+    if (
+        state not in ("playing", "paused")
+        or type(observed_at) not in (float, int)
+        or type(position) not in (float, int)
+        or not isfinite(observed_at)
+        or not isfinite(position)
+        or not now - 30 <= observed_at <= now + 2
+        or not 0 <= position < 86400
+    ):
+        return
+
+    with _state_lock:
+        playback = _playback
+        if (
+            playback is None
+            or not _initiated_at
+            or observed_at < _initiated_at
+            or monotonic() >= playback.expires_at
+            or (_observation and observed_at <= _observation[0])
+        ):
+            return
+
+        # The observer's position is relative to the track on Alexa. MA still
+        # owns the starting stream, so an offset from a later track cannot be
+        # applied to that stream. The playlist name distinguishes Dashboard
+        # Music from another provider playing the same song on the group.
+        track = playback.tracks[playback.start_index]
+        phrase = _option("dashboard_music_handoff_phrase") or "Dashboard Music"
+        if report.get("playlist") != phrase or report.get("title") != track.title:
+            return
+        if len(track.artists) == 1 and report.get("artist") != track.artists[0]:
+            return
+
+        _observation = (
+            observed_at,
+            "PLAYING" if state == "playing" else "PAUSED",
+            min(round(position * 1000), track.duration_ms),
+        )
+
+
+def playback_observation() -> dict[str, object]:
+    """Return MA's native group report without consulting the custom skill."""
+    with _state_lock:
+        if _playback is None or monotonic() >= _playback.expires_at or not _observation:
+            return {"current": False}
+
+        observed_at, activity, offset = _observation
+        return {
+            "current": True,
+            "activity": activity,
+            "offsetMs": offset,
+            "observedAt": observed_at,
+            "ageSeconds": max(0.0, time() - observed_at),
+        }
 
 
 def _https(url: object) -> str:
@@ -252,7 +318,7 @@ def launch(
     payload: Mapping[str, object], stream_url: str, image_url: str | None
 ) -> bool:
     """Stage the queue, then accept the start only after Alexa requests audio."""
-    global _playback, _search_deadline, _owner
+    global _playback, _search_deadline, _owner, _initiated_at, _observation
     deadline = monotonic() + START_BUDGET_SECONDS
     with _launch_lock:
         try:
@@ -273,6 +339,8 @@ def launch(
             _playback = playback
             _search_deadline = deadline
             _owner = ""
+            _initiated_at = 0.0
+            _observation = None
             _initiated.clear()
         try:
             _dispatch()
@@ -295,7 +363,7 @@ def launch(
 
 def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
     """Resolve the short-lived launch alias and limit callbacks to its account."""
-    global _owner
+    global _owner, _initiated_at
     payload = obj(directive.get("payload"))
     header = obj(directive.get("header"))
     user = user_id(payload)
@@ -337,6 +405,8 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             if not _initiated.is_set() and monotonic() >= _search_deadline:
                 return error("CONTENT_NOT_FOUND", "The dashboard launch expired.")
             response = handle_playback(directive, playback)
+            if not _initiated.is_set():
+                _initiated_at = time()
             _initiated.set()
             logger.info(
                 "Alexa initiated the native queue with %d items", len(playback.tracks)
