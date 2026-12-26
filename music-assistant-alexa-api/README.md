@@ -158,6 +158,13 @@ that position. Alexa Media Player can report a voice Stop as paused. MA
 accepts recent observations of the currently launched playlist and starting
 track. It cannot apply a later track's position to the starting stream.
 
+Send `state: stopped` with `observed_at` when the configured MA queue
+becomes idle while Alexa is quiet, or when a recent spoken Stop is confirmed
+by the Alexa group's transition to paused. The report retires the current
+queue, so later Next prefetches get a clean end-of-queue response. The Home
+Assistant automation sends MA Stop only when a spoken Stop successfully retired
+that queue. Pause reports keep the current queue available for Resume.
+
 Alexa can request the next item either for prefetch or because the user asked
 to skip. Prefetch leaves the queue alone. An explicit Next tells MA to play
 the requested item in a new stream session. This lets single-stream sources
@@ -166,5 +173,28 @@ push updates stream URLs and IDs in the existing Alexa queue and skips the
 launch routine. If MA takes too long to prepare the replacement, the callback
 returns an error and rejects the late push. Alexa's automatic prefetch can
 still time out while Soloist is occupied with the current track.
+
+### Position after a dashboard seek
+
+Music Assistant restarts the audio stream at the requested track position.
+Alexa's Show progress bar measures time from the start of that replacement
+stream, while the item metadata still gives the full song duration. Charlotte
+shows Music Assistant's track position. For example, after seeking to 1:00 of
+a 6:22 song, an Echo Show can start its display at 0:00 of 6:22 while the audio
+plays from 1:00.
+
+Alexa's stream offset instructs the player where to start reading the stream.
+It cannot set the displayed position independently. Adding the Music Assistant
+seek time to that field would seek again within audio that already starts at
+the requested point. A native track-relative clock would require a seekable
+stream for the full track.
+
+A same-item seek to a nonzero position reuses the content ID returned to
+Alexa, while every replacement playback has its own queue ID. This avoids
+advertising the same track as new content and rejects next-item callbacks
+from the previous queue. Alexa controls which entries it displays in
+Recently Played.
+
+[Alexa stream and item fields](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-components-reference.html)
 
 [Amazon Music Skill API](https://developer.amazon.com/en-US/docs/alexa/music-skills/api-reference-overview.html)
