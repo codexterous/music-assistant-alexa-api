@@ -16,6 +16,9 @@ export SKILL_DEPLOYMENT_PATH="/data/skill-deployment.json"
 export PYTHONFAULTHANDLER=1
 export HA_INGRESS_ENABLED=true
 
+# A replacement pilot imports its verified snapshot before opening its listeners.
+/app/venv/bin/python /app/src/pilot_migration.py
+
 # Set this option in Home Assistant after installation so the public build
 # does not contain a household's fixture URL. Private builds may still supply
 # their own default through the Docker build argument.
