@@ -34,9 +34,8 @@ class Track:
             "type": "TRACK",
             "name": _spoken_name(self.title),
             "authors": [{"name": _spoken_name(artist)} for artist in self.artists],
+            "art": _art(self.artwork_url),
         }
-        if self.artwork_url:
-            metadata["art"] = {"sources": [{"url": self.artwork_url}]}
         return {
             "id": self.item_id,
             "playbackInfo": {"type": "DEFAULT"},
@@ -46,6 +45,7 @@ class Track:
                 {"type": "COMMAND", "name": "NEXT", "enabled": index + 1 < count},
                 {"type": "COMMAND", "name": "PREVIOUS", "enabled": index > 0},
             ],
+            "rules": {"feedbackEnabled": False},
             "stream": {
                 "id": f"{content_id}-{self.item_id}",
                 "uri": self.audio_url,
@@ -78,6 +78,11 @@ class Playback:
 def obj(value: object) -> Mapping[str, object]:
     """Narrow an optional nested JSON field to an object."""
     return cast(dict[str, object], value) if isinstance(value, dict) else {}
+
+
+def _art(url: str) -> dict[str, object]:
+    """Supply Alexa's required art object even if MA has no public artwork."""
+    return {"sources": [{"url": url}] if url else []}
 
 
 def _spoken_name(text: str) -> dict[str, object]:
@@ -155,6 +160,7 @@ def resolved(playback: Playback, name: str) -> dict[str, Any]:
                 "metadata": {
                     "type": "PLAYLIST",
                     "name": _spoken_name(name),
+                    "art": _art(playback.tracks[playback.start_index].artwork_url),
                 },
             }
         },
@@ -181,6 +187,7 @@ def handle_playback(
                     "type": "ALEXA_AUDIO_PLAYER_QUEUE",
                     "id": playback.content_id,
                     "controls": [],
+                    "rules": {"feedback": {"type": "PREFERENCE", "enabled": False}},
                     "firstItem": playback.item(playback.start_index),
                 }
             },
