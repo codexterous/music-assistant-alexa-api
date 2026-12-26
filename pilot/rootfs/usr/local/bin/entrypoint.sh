@@ -16,7 +16,7 @@ export SKILL_DEPLOYMENT_PATH="/data/skill-deployment.json"
 export PYTHONFAULTHANDLER=1
 export HA_INGRESS_ENABLED=true
 
-# A replacement pilot imports its verified snapshot before opening its listeners.
+# A replacement app imports its verified snapshot before opening its listeners.
 /app/venv/bin/python /app/src/pilot_migration.py
 
 # The upstream application stores the current stream in memory, so it must run

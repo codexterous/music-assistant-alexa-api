@@ -1,4 +1,4 @@
-"""Import a protected snapshot before a replacement pilot starts."""
+"""Import a protected snapshot before a replacement app starts."""
 
 import json
 import os
@@ -46,7 +46,7 @@ def _import_file(source: bytes, destination: Path) -> None:
 
 
 def import_settings(snapshot: Path, data: Path) -> bool:
-    """Seed a fresh pilot with four state files from a verified app backup."""
+    """Seed a fresh install with four state files from a verified app backup."""
     imported: Path = data / IMPORTED
     if imported.exists() or not (snapshot / "ready").is_file():
         return False
@@ -88,7 +88,7 @@ def import_settings(snapshot: Path, data: Path) -> bool:
 def main() -> None:
     """Run the handover before the add-on listens for playback requests."""
     if import_settings(Path("/pilot-migration"), Path("/data")):
-        print("Imported Alexa pilot settings and device pairings.")
+        print("Imported Alexa settings and device pairings.")
 
 
 if __name__ == "__main__":

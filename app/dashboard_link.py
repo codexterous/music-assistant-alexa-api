@@ -48,7 +48,7 @@ def configured() -> bool:
 
 
 def required() -> bool:
-    """Fail closed during partial setup, while preserving unconfigured pilots."""
+    """Fail closed during partial setup, preserving apps without linking."""
     return bool(
         dashboard_music._option("dashboard_music_link_secret")
         or dashboard_music._option("dashboard_music_redirects")
@@ -92,7 +92,7 @@ def credential_error(token: object, kind: str = "access") -> str | None:
 
 @link.before_request
 def _limit_request() -> Response | None:
-    """Restrict both public handlers to small form submissions on configured pilots."""
+    """Accept small form submissions only when account linking is configured."""
     request.max_content_length = 16384
     if not configured():
         return Response("Linking is unavailable.", 404)
@@ -172,7 +172,7 @@ def authorize() -> Response:
         """<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1">
         <title>Link Dashboard Music</title><h2>Link Dashboard Music</h2>
         <p>Allow Alexa to play the Music Assistant group queue. In Home Assistant,
-        open the Alexa pilot and select Get linking code.</p>
+        open Music Assistant Alexa API and select Get linking code.</p>
         {% if failed %}<p role="alert">Invalid or expired code. Get a new code in Home Assistant.</p>{% endif %}
         <form method="post"><label>Linking code <input name="pin" inputmode="numeric"
         autocomplete="one-time-code" maxlength="8" required></label>

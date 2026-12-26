@@ -94,6 +94,7 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
     """
+    Without a catalog alias, Search uses the service name for the playlist.
     A group Play push stages the selected MA track and its real neighbors before
     calling HA. The plain music request and Initiate hand that item and its art to Alexa.
     Repeated Next requests stay on the same successor even when Alexa prefetches.
@@ -136,6 +137,7 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
     content = searches[0]["payload"]["content"]
     content_id = content["id"]
     assert content_id != ALIAS
+    assert content["metadata"]["name"]["display"] == "Dashboard Music"
     assert content["metadata"]["art"] == {
         "sources": [{"url": "https://images.example.test/current.png"}]
     }
@@ -234,7 +236,8 @@ def test_get_item_renews_the_same_active_queue_item(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
     """
-    Alexa may refresh a cached stream after its advertised hour expires.
+    Search should identify the configured playlist while its ID identifies
+    the specific queue. Alexa may refresh a cached stream after an hour.
     Give the linked account a new descriptor for the same item and MA session.
     A new Alexa account or a replaced queue cannot claim the old item.
     """
@@ -262,6 +265,10 @@ def test_get_item_renews_the_same_active_queue_item(
     with freeze_time("2026-12-26T19:00:00Z", real_asyncio=True) as clock:
         assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
         resolved = client.post(SKILL_PATH, json=_search()).json
+        assert (
+            resolved["payload"]["content"]["metadata"]["name"]["display"]
+            == "House queue"
+        )
         content_id = resolved["payload"]["content"]["id"]
         initiate = _directive(
             "Alexa.Media.Playback", "Initiate", {"contentId": content_id}

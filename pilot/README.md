@@ -1,4 +1,4 @@
-# Dashboard Music pilot
+# Music Assistant Alexa API
 
 This is the maintained skill fork for the existing Home Assistant
 `ma_alexa_api_pilot` app. It starts at upstream release `v2026.12.2` and carries
@@ -13,15 +13,15 @@ Check the diff against the installed release, especially changes to the custom
 skill, upstream app packaging, and the ASK SDK verifier. Resolve conflicts in
 the fork and run `python -m pytest tests/ -q`. The Windows host has differences
 in upstream tests that exercise Linux file modes and process signals. Compare
-the installed pilot baseline on the same host before treating such failures
+the installed version on the same host before treating such failures
 as regressions.
 
 The `pilot/` recipe builds on the same pinned upstream skill image as the
-existing pilot. When adopting another upstream release, update the base
+installed app. When adopting another upstream release, update the base
 tag and digest in `pilot/Dockerfile`. Supervisor validates `build.yaml` image
 names without digests, so the pinned base belongs in the Dockerfile. Keep the app
 slug and ingress ports stable when exporting an in-place upgrade. Bump the
-pilot version before exporting a new package.
+app version before exporting a new package.
 
 Export a committed revision with
 `python scripts/export_dashboard_music_pilot.py DESTINATION --ref REF`.
@@ -47,7 +47,7 @@ token. Verify Playback.Initiate separately. Use the certificate type that
 matches the public host.
 
 Set the endpoint path to POST /ma-alexa-skill/dashboard-music. Enable exactly
-the interfaces and requests the pilot implements.
+the interfaces and requests the app implements.
 
 | Interface | Requests |
 | --- | --- |
@@ -61,7 +61,7 @@ snapshot can serve a refresh for up to four hours, but Music Assistant still
 controls the audio session. A stopped or superseded session cannot be revived
 through this callback.
 
-Set these values in the pilot's Configuration tab.
+Set these values in the app's Configuration tab.
 
 | Option | Value |
 | --- | --- |
@@ -82,21 +82,26 @@ URLs by appending `/authorize` and `/token` to the Music endpoint. Allow GET and
 POST for authorization and POST with Authorization for token exchange. Set the
 redirect allowlist from the vendor's Alexa Redirect URLs in Account Linking.
 
-Open the pilot through Home Assistant ingress and select **Get linking code**.
+Open Music Assistant Alexa API in Home Assistant and select **Get linking code**.
 In the Alexa app, link Dashboard Music with that eight-digit code within five
 minutes. Each new code replaces the previous PIN. The private key in app data
 survives restarts. A completed relink replaces it and revokes older tokens.
-The pilot holds group launches until the first token exchange to prevent an
+The app holds group launches until the first token exchange to prevent an
 unlinked request falling through to another music service. A successful Search
 alone does not confirm playback. Check for Initiate and group player activity.
 Cycling development enablement can drop the account link.
 
 ### Launch the group
 
-In Home Assistant, use the local webhook secret for the trigger. Send one
-explicit playlist request to a physical Echo in the group through Alexa Media
-Player. In this pilot, Speaker Check is the registered playlist alias for the
-pending queue. The example uses Amazon's provider-first playlist syntax.
+Home Mix is the catalog playlist for the selected Music Assistant queue.
+Set `dashboard_music_handoff_phrase` to `Home Mix` and
+`dashboard_music_handoff_entity` to `dashboard-music-home-mix` to match the
+playlist entry in the skill's Amazon catalog. Search returns the configured
+name and a unique ID for the current launch. The tracks come from the queue.
+
+Create an Alexa+ routine named **Dashboard Music Whole Home** with one
+custom action, `play the playlist Home Mix on Dashboard Music in the Whole Home group`.
+Use the local webhook to run that routine on a physical member of the group.
 Alexa+ can route a generic music request to another provider even after
 Dashboard Music receives Search. Check the member's command history alongside
 the signed callbacks before repeating a failed launch.
@@ -113,8 +118,8 @@ actions:
     target:
       entity_id: media_player.echo_group_member
     data:
-      media_content_type: custom
-      media_content_id: play the Dashboard Music playlist Speaker Check in Whole Home
+      media_content_type: routine
+      media_content_id: Dashboard Music Whole Home
 mode: single
 ```
 
@@ -127,7 +132,7 @@ Only the opted-in player's playback pushes launch this path. The app uses the
 MA 2.11 MP3 `/single/` route for each item in the current session. Its public
 audio host must allow these paths.
 
-The pilot snapshots up to 500 items and keeps the latest launch only. Queue
+The app snapshots up to 500 items and keeps the latest launch only. Queue
 edits or new Endless Mix tracks after launch aren't included in that snapshot.
 Alexa can ask for Next while it buffers, so the app returns the next item
 without issuing any command to Music Assistant. The app does not infer actual

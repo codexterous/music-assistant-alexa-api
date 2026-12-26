@@ -1,4 +1,4 @@
-"""Receive Amazon-signed Music Skill directives on the private pilot endpoint."""
+"""Receive Amazon-signed Music Skill directives for speaker groups."""
 
 from uuid import uuid4
 
@@ -37,7 +37,7 @@ def _handle_signed_directive() -> Response:
         if not dashboard_link.configured():
             return Response("Dashboard Music linking is incomplete.", status=503)
         # Amazon signs the envelope. The user token independently authorizes
-        # the owner of this pilot, including on requests for prefetched tracks.
+        # the owner of this app, including on requests for prefetched tracks.
         payload = obj(directive.get("payload"))
         user = obj(obj(payload.get("requestContext")).get("user"))
         problem = dashboard_link.credential_error(user.get("accessToken"))
