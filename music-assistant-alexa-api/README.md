@@ -37,9 +37,31 @@ after the handover.
 
 ## Native queue for one Alexa group
 
-Use the public Music Skill endpoint `POST /ma-alexa-skill/dashboard-music`.
-Enable the development skill on the Amazon account that owns the speaker
-group. Set these values in the pilot's Configuration tab.
+Keep the skill in development with an en-US voice model. The development
+account must own or have test access on the Echoes. The supported Amazon
+console setup uses an AWS Lambda ARN. This deployment instead stores the
+HTTPS endpoint through Alexa Skill Management API, which can save the URL
+even when the console's endpoint field rejects it. Saving the manifest and
+reaching the HTTPS listener are separate from Amazon delivering a signed
+Music directive. Until a real directive arrives, treat HTTPS delivery as
+unverified. Use the certificate type that matches the public host.
+
+Set the endpoint path to POST /ma-alexa-skill/dashboard-music. Enable exactly
+the interfaces and requests the pilot implements.
+
+| Interface | Requests |
+| --- | --- |
+| Alexa.Media.Search | GetPlayableContent |
+| Alexa.Media.Playback | Initiate |
+| Alexa.Audio.PlayQueue | GetNextItem, GetPreviousItem |
+| Alexa.Media.PlayQueue | GetItem, GetView |
+
+GetItem refreshes a cached descriptor for the same queue and track. The latest
+snapshot can serve a refresh for up to four hours, but Music Assistant still
+controls the audio session. A stopped or superseded session cannot be revived
+through this callback.
+
+Set these values in the pilot's Configuration tab.
 
 | Option | Value |
 | --- | --- |
