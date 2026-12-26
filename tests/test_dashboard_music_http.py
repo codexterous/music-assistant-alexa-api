@@ -95,11 +95,13 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
 ) -> None:
     """
     A group Play push stages the selected MA track and its real neighbors before
-    calling HA. Signed Search and Initiate hand that item and its art to Alexa.
+    calling HA. The plain music request and Initiate hand that item and its art to Alexa.
     Repeated Next requests stay on the same successor even when Alexa prefetches.
     """
     _configure(monkeypatch)
     monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.delenv("DASHBOARD_MUSIC_HANDOFF_PHRASE")
+    monkeypatch.delenv("DASHBOARD_MUSIC_HANDOFF_ENTITY")
     searches: list[dict] = []
 
     def verify(headers: Mapping[str, str], raw_body: str, envelope: None) -> None:
@@ -109,7 +111,20 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
 
     def dispatch() -> None:
         """Exercise an Alexa callback that races the webhook response."""
-        searches.append(client.post(SKILL_PATH, json=_search()).json)
+        unrelated = client.post(SKILL_PATH, json=_search()).json
+        assert unrelated["payload"]["type"] == "CONTENT_NOT_FOUND"
+
+        plain_search = _search()
+        plain_search["payload"]["selectionCriteria"]["attributes"] = []
+        search = client.post(SKILL_PATH, json=plain_search).json
+        searches.append(search)
+        content_id = search["payload"]["content"]["id"]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        assert (
+            "playbackMethod" in client.post(SKILL_PATH, json=initiate).json["payload"]
+        )
 
     unsigned = client.post(SKILL_PATH, json=_search())
     assert unsigned.status_code == 403
@@ -197,6 +212,7 @@ def test_ambiguous_webhook_failure_discards_the_pending_launch(
         raise TimeoutError
 
     monkeypatch.setattr(dashboard_music, "_dispatch", timed_out)
+    monkeypatch.setattr(dashboard_music, "START_BUDGET_SECONDS", 0)
     assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 503
     assert dashboard_music._playback is None
 
@@ -219,7 +235,19 @@ def test_get_item_renews_the_same_active_queue_item(
     """
     _configure(monkeypatch)
     monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
-    monkeypatch.setattr(dashboard_music, "_dispatch", lambda: None)
+
+    def dispatch() -> None:
+        """Have Alexa claim the snapshot and initiate playback during launch."""
+        search = client.post(SKILL_PATH, json=_search()).json
+        content_id = search["payload"]["content"]["id"]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        assert (
+            "playbackMethod" in client.post(SKILL_PATH, json=initiate).json["payload"]
+        )
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
 
     def verify(headers: Mapping[str, str], raw_body: str, envelope: None) -> None:
         """Stand in for a successful verification of an Alexa directive."""
@@ -276,3 +304,20 @@ def test_get_item_renews_the_same_active_queue_item(
             client.post(SKILL_PATH, json=request).json["payload"]["type"]
             == "ITEM_NOT_FOUND"
         )
+
+
+def test_ma_launch_requires_an_alexa_initiate(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    Home Assistant can accept the webhook even when Alexa ignores the command.
+    MA should see a failed start and the pending queue must reject a late
+    search after the handoff timeout, rather than playing unexpectedly later.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(dashboard_music, "_dispatch", lambda: None)
+    monkeypatch.setattr(dashboard_music, "START_BUDGET_SECONDS", 0)
+
+    assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 503
+    assert dashboard_music._playback is None

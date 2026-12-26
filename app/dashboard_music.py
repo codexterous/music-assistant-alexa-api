@@ -7,7 +7,7 @@ import os
 import re
 from collections.abc import Mapping
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 from time import monotonic
 from typing import Any
 from urllib.error import URLError
@@ -17,6 +17,7 @@ from uuid import uuid4
 
 import aiohttp
 from dashboard_music_queue import (
+    PLAYBACK,
     SEARCH,
     Playback,
     Track,
@@ -41,7 +42,9 @@ logger = logging.getLogger(__name__)
 # Single-item and flow playback use these same identifiers in MA 2.11.
 QUEUE_PATH = re.compile(r"/(?:flow|single)/([^/]+)/([^/]+)/([^/]+)/([^/]+[.]mp3)$")
 OPTIONS_PATH = Path("/data/options.json")
-SEARCH_WINDOW = 20
+# MA gives /ma/push-url ten seconds. Leave time to return a response after
+# reading the queue, dispatching the webhook and waiting for Alexa's Initiate.
+START_BUDGET_SECONDS = 8.5
 # Keep the latest MA session available for GetItem after Alexa's one-hour
 # descriptor cache expires. A newer start still replaces this snapshot.
 SNAPSHOT_LIFETIME = 4 * 3600
@@ -52,6 +55,7 @@ QUEUE_PAGE_SIZE = 500
 # while the webhook request that triggered it is still in flight.
 _launch_lock = Lock()
 _state_lock = Lock()
+_initiated = Event()
 _playback: Playback | None = None
 _search_deadline = 0.0
 _owner = ""
@@ -80,13 +84,7 @@ def _option(name: str) -> str:
 
 def _player() -> str:
     """Enable native playback only when a player and a local webhook are configured."""
-    if not (
-        _webhook_id()
-        and _option("dashboard_music_handoff_phrase")
-        and _option("dashboard_music_handoff_entity")
-    ):
-        return ""
-    return _option("dashboard_music_player_id")
+    return _option("dashboard_music_player_id") if _webhook_id() else ""
 
 
 def _webhook_id() -> str:
@@ -253,8 +251,9 @@ def _dispatch() -> None:
 def launch(
     payload: Mapping[str, object], stream_url: str, image_url: str | None
 ) -> bool:
-    """Stage playback before Alexa can ask for it and report dispatch to MA."""
+    """Stage the queue, then accept the start only after Alexa requests audio."""
     global _playback, _search_deadline, _owner
+    deadline = monotonic() + START_BUDGET_SECONDS
     with _launch_lock:
         try:
             playback = _snapshot(payload, stream_url, image_url)
@@ -272,20 +271,26 @@ def launch(
 
         with _state_lock:
             _playback = playback
-            _search_deadline = monotonic() + SEARCH_WINDOW
+            _search_deadline = deadline
             _owner = ""
+            _initiated.clear()
         try:
             _dispatch()
         except (OSError, URLError) as exc:
-            # An HTTP timeout can arrive after HA sent the command. Clear the
-            # staged queue and fail this start so MA will not send a second,
-            # legacy playback command while the native one is in flight.
-            with _state_lock:
-                _playback = None
-            logger.warning("Native queue launch failed (%s)", type(exc).__name__)
-            return False
-        logger.info("Dispatched native Alexa queue with %d items", len(playback.tracks))
-        return True
+            # HA can dispatch the command before the HTTP request times out.
+            # Only a matching Alexa callback can settle an ambiguous result.
+            logger.warning("Native queue dispatch failed (%s)", type(exc).__name__)
+
+        _initiated.wait(timeout=max(0, deadline - monotonic()))
+        with _state_lock:
+            if _initiated.is_set():
+                return True
+
+            # No valid Initiate arrived. Invalidate the pending ID while holding
+            # the callback lock so a late request cannot start this queue.
+            _playback = None
+        logger.warning("Alexa did not initiate the native queue")
+        return False
 
 
 def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
@@ -307,9 +312,7 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             phrase = _option("dashboard_music_handoff_phrase")
             entity = _option("dashboard_music_handoff_entity")
             if (
-                not phrase
-                or not entity
-                or monotonic() >= _search_deadline
+                monotonic() >= _search_deadline
                 or (_owner and _owner != user)
                 or not is_handoff(payload, entity, phrase)
             ):
@@ -325,9 +328,17 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
         if _owner != user:
             return error("CONTENT_NOT_FOUND", "There is no active dashboard queue.")
 
-    if (
-        header.get("name") == "Initiate"
-        and payload.get("contentId") == playback.content_id
-    ):
-        logger.info("Alexa requested the first native queue item")
+        if (header.get("namespace"), header.get("name")) == (
+            PLAYBACK,
+            "Initiate",
+        ) and payload.get("contentId") == playback.content_id:
+            if not _initiated.is_set() and monotonic() >= _search_deadline:
+                return error("CONTENT_NOT_FOUND", "The dashboard launch expired.")
+            response = handle_playback(directive, playback)
+            _initiated.set()
+            logger.info(
+                "Alexa initiated the native queue with %d items", len(playback.tracks)
+            )
+            return response
+
     return handle_playback(directive, playback)
