@@ -170,7 +170,9 @@ that queue. Pause reports keep the current queue available for Resume.
 Home Assistant reserves the observed track and a position in seconds with
 local `POST /dashboard-music/seek` using the same Bearer credential. After a
 reservation, HA sends native Next to the group. The signed user-initiated
-callback returns the current item with a new Music Assistant stream. Only
+callback returns a fresh Alexa item ID and the replacement Music Assistant
+stream for the same track in the same queue. A retry receives the same
+replacement item ID. Only
 ordinary prefetches get the next song while the reservation is pending.
 HA uses the returned reservation ID to wait for the replacement. Alexa
 still measures its on-device progress from the start of the replacement stream.
