@@ -105,6 +105,11 @@ _prefetch_generation: Playback | None = None
 _prefetch_tickets: dict[int, PrefetchTicket] = {}
 _confirmed_position: EchoPosition | None = None
 
+# The signed currentItemReference is a queue cursor, not proof that audio
+# started. Keep it separate from the Echo clock. Snapshot identity prevents
+# a late callback from moving a new session, even after a same-item seek.
+_signed_cursor: tuple[Playback, int] | None = None
+
 
 @dataclass(frozen=True)
 class RetiredQueue:
@@ -173,31 +178,31 @@ def reserve_seek(commands: Mapping[str, object]) -> tuple[int, str]:
         if playback is None or not _initiated.is_set() or now >= playback.expires_at:
             return 409, ""
 
-        # The name published by Alexa can briefly be the name of the skill.
-        # Require the exact track too, so another provider cannot use this seek.
+        # The playlist label guards against controlling another provider.
+        # It is never a track selector. A signed Alexa item identifies the
+        # song even after several natural advances past MA's starting item.
         labels = {_option("dashboard_music_handoff_phrase"), "Dashboard Music"}
         labels.discard("")
         playlist = commands.get("playlist")
-        title = commands.get("title")
         if not isinstance(playlist, str) or playlist not in labels:
             return 409, ""
 
-        # Alexa can play a prefetched successor while MA reports the earlier
-        # track. Find a unique candidate in this queue and confirm its identity
-        # against the signed Alexa item reference before changing the stream.
         index = playback.start_index
-        if playback.tracks[index].title != title:
-            matches = [
-                item_index
-                for item_index in range(index + 1, len(playback.tracks))
-                if playback.tracks[item_index].title == title
-            ]
-            if len(matches) != 1:
-                return 409, ""
-            index = matches[0]
+        if _signed_cursor is not None and _signed_cursor[0] is playback:
+            index = _signed_cursor[1]
+
+        # Reject an out-of-date display before asking HA for native Next.
+        # The Echo reports whole seconds, MA can include fractional seconds.
+        # Duration is only a guard. The signed callback must still name
+        # exactly the reserved item before any MA command can be sent.
+        track = playback.tracks[index]
+        duration = commands.get("duration")
         if (
-            index + 1 >= len(playback.tracks)
-            or position * 1000 >= playback.tracks[index].duration_ms
+            type(duration) not in (int, float)
+            or not isfinite(duration)
+            or abs(duration * 1000 - track.duration_ms) >= 1000
+            or index + 1 >= len(playback.tracks)
+            or position * 1000 >= track.duration_ms
         ):
             return 409, ""
 
@@ -296,19 +301,31 @@ def _prefetch_response(
     reference: Mapping[str, object],
 ) -> dict[str, Any]:
     """Keep Alexa's successor metadata while deferring its audio request."""
-    global _prefetch_generation
+    global _prefetch_generation, _signed_cursor
     origin = _prefetch_origin()
     index = playback.index_for_item(reference.get("id"))
-    if not origin or index is None or index < playback.start_index:
+    if index is None or index < playback.start_index:
         return answer
     item = answer["payload"].get("item")
-    if item is None:
+    if item is None and answer["payload"].get("isQueueFinished") is not True:
         return answer
     next_index = index + 1
 
     with _state_lock:
         if _playback is not playback:
             return queue_finished()
+        # The current reference is signed. Never select the *next* item
+        # from the response. Natural playback can only move forward in
+        # one snapshot. Explicit Previous, Next and Seek replace it.
+        if (
+            _signed_cursor is None
+            or _signed_cursor[0] is not playback
+            or index > _signed_cursor[1]
+        ):
+            _signed_cursor = (playback, index)
+        if not origin or item is None:
+            return answer
+
         # Bind the public URL to this exact snapshot. The request carries no
         # file path or URL that a client could substitute for the next track.
         if _prefetch_generation is not playback:

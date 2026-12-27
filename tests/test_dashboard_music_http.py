@@ -69,6 +69,7 @@ def _configure(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard_music, "_prefetch_generation", None)
     monkeypatch.setattr(dashboard_music, "_prefetch_tickets", {})
     monkeypatch.setattr(dashboard_music, "_confirmed_position", None)
+    monkeypatch.setattr(dashboard_music, "_signed_cursor", None)
 
 
 def _push(player_id: str = GROUP, launch: bool = True) -> dict[str, object]:
@@ -379,20 +380,26 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
     monkeypatch.setattr(dashboard_music, "_play_replacement", replace_stream)
     assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+    # The signed current reference anchors the reservation even when MA
+    # still reports the earlier song. No title goes into the seek command.
+    ref = {"currentItemReference": references[0]}
+    prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", ref)
+    assert (
+        client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"]
+        == next_item
+    )
     seek = {
-        "title": "Upcoming track (Acoustic)"
-        if advanced
-        else "Selected track (Extended Mix)",
+        "duration": 42 if advanced else 31,
         "playlist": "Dashboard Music",
         "position": position,
     }
+    stale = {**seek, "duration": 95}
+    assert client.post(seek_path, headers=auth, json=stale).status_code == 409
     assert client.post(seek_path, json=seek).status_code == 403
     reservation = client.post(seek_path, headers=auth, json=seek)
     assert reservation.status_code == 202
     assert client.post(seek_path, headers=auth, json=seek).status_code == 423
 
-    ref = {"currentItemReference": references[0]}
-    prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", ref)
     assert (
         client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"]
         == next_item
@@ -405,7 +412,10 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     callback["header"]["messageId"] = "same-signed-request"
     replacement = client.post(SKILL_PATH, json=callback).json["payload"]["item"]
     assert replacement["id"] != references[0]["id"]
-    assert replacement["metadata"]["name"]["display"] == seek["title"]
+    expected = (
+        "Upcoming track (Acoustic)" if advanced else "Selected track (Extended Mix)"
+    )
+    assert replacement["metadata"]["name"]["display"] == expected
     assert replacement["stream"]["offsetInMilliseconds"] == 0
     assert "/seek-session/" in replacement["stream"]["uri"]
     retry = client.post(SKILL_PATH, json=callback).json["payload"]["item"]
@@ -1022,3 +1032,64 @@ def test_relay_uses_only_the_configured_stream_origins(
     )
     with raises(ValueError):
         dashboard_music_http._stream_source(public + path)
+
+
+def test_seek_rejects_a_changed_signed_reference_with_the_same_title(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    Two consecutive items can have identical names and durations. A seek
+    reserved for the first must never skip or seek the second when Alexa
+    advances during the handoff, even if both songs are called "17".
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(_request_verifier, "verify", lambda *args: None)
+    monkeypatch.setenv("DASHBOARD_MUSIC_PREFETCH_ORIGIN", "https://skill.example.test")
+
+    async def duplicate_titles(queue_id: str) -> list[dict[str, object]]:
+        """Model distinct queue items with the same numeric title."""
+        assert queue_id == GROUP
+        return [
+            {"queue_item_id": item, "name": "17", "duration": 196}
+            for item in ("item-b", "item-c", "item-d")
+        ]
+
+    monkeypatch.setattr(dashboard_music, "_queue_items", duplicate_titles)
+    reference: dict[str, str] = {}
+
+    def dispatch() -> None:
+        """Obtain the signed queue identity before the first lookahead."""
+        content = client.post(SKILL_PATH, json=_search()).json["payload"]["content"][
+            "id"
+        ]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content}
+        )
+        playback = client.post(SKILL_PATH, json=initiate).json["payload"][
+            "playbackMethod"
+        ]
+        reference.update(contentId=content, queueId=playback["id"], id="item-b")
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+    request = _directive(
+        "Alexa.Audio.PlayQueue",
+        "GetNextItem",
+        {"currentItemReference": reference, "isUserInitiated": False},
+    )
+    assert (
+        client.post(SKILL_PATH, json=request).json["payload"]["item"]["id"] == "item-c"
+    )
+    status, token = dashboard_music.reserve_seek(
+        {"playlist": "Dashboard Music", "position": 183, "duration": 196}
+    )
+    assert status == 202
+
+    reference["id"] = "item-c"
+    request["payload"]["isUserInitiated"] = True
+    request["header"]["messageId"] = "advanced-at-boundary"
+    assert (
+        client.post(SKILL_PATH, json=request).json["payload"]["type"]
+        == "ITEM_NOT_FOUND"
+    )
+    assert dashboard_music.wait_for_seek(token) == 502
