@@ -492,6 +492,15 @@ def observe_playback(report: Mapping[str, object]) -> None:
             _observation = sample
 
 
+def has_active_session() -> bool:
+    """Check whether the add-on still owns a native queue, even during Pause."""
+    # Silence or a missing position is normal during a launch or a long pause.
+    # Check the same snapshot and deadline used by Alexa callbacks under the
+    # same lock. Polling must never extend the life of an abandoned queue.
+    with _state_lock:
+        return _playback is not None and monotonic() < _playback.expires_at
+
+
 def playback_observation() -> dict[str, object]:
     """Return MA's native group report without consulting the custom skill."""
     with _state_lock:

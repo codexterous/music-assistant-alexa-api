@@ -158,6 +158,11 @@ that position. Alexa Media Player can report a voice Stop as paused. MA
 accepts recent observations of the currently launched playlist and starting
 track. It cannot apply a later track's position to the starting stream.
 
+While the group is paused, send `{"state":"session"}` to the same local endpoint.
+Only HTTP 200 with `{"active":false}` confirms the queue has expired or been
+lost, for example after an app restart. This read never extends the queue or
+sends a device command. A missing playback observation alone is inconclusive.
+
 Send `state: stopped` with `observed_at` when the configured MA queue
 becomes idle while Alexa is quiet, or when a recent spoken Stop is confirmed
 by the Alexa group's transition to paused. The report retires the current
