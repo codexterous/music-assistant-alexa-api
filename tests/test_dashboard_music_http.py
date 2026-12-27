@@ -109,16 +109,10 @@ async def _read_queue(queue_id: str) -> list[dict[str, object]]:
     return ITEMS
 
 
-def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing(
+def _start_lookahead(
     client: FlaskClient, monkeypatch: MonkeyPatch
-) -> None:
-    """
-    Alexa fetches the next song once. The early GET must stay successful
-    without reading from MA until the current song has buffered its tail. A new stream session revokes
-    the old URL so a late fetch cannot compete with the new track or a seek.
-    Once Alexa advances, a confirmed report controls the later track's
-    prefetch timing without changing MA's original playback position.
-    """
+) -> tuple[str, dict[str, str]]:
+    """Start an MA session and return the signed successor path and item reference."""
     _configure(monkeypatch)
 
     async def longer_queue(queue_id: str) -> list[dict[str, object]]:
@@ -132,8 +126,6 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     monkeypatch.setattr(_request_verifier, "verify", lambda *args: None)
     monkeypatch.setenv("DASHBOARD_MUSIC_PREFETCH_ORIGIN", "https://skill.example.test")
     references: list[dict[str, str]] = []
-    now = 1_800_000_000.0
-    monkeypatch.setattr(dashboard_music, "time", lambda: now)
 
     def dispatch() -> None:
         """Start the actual native queue through the signed HTTP handler."""
@@ -159,7 +151,22 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     uri = urlsplit(item["stream"]["uri"])
     assert uri.netloc == "skill.example.test"
     assert uri.path == "/dashboard-music/audio"
-    audio = uri.path + "?" + uri.query
+    return uri.path + "?" + uri.query, references[0]
+
+
+def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    Alexa fetches the next song once. Keep that GET alive without reading
+    from MA until the current song has buffered its tail. A subsequent Echo
+    report schedules the following song without changing MA's clock. A new
+    session must revoke both URLs and end any outstanding wait.
+    """
+    now = 1_800_000_000.0
+    monkeypatch.setattr(dashboard_music, "time", lambda: now)
+    audio, reference = _start_lookahead(client, monkeypatch)
+
     # Advance the clock between chunks to model one long-lived request.
     # The real Echo did not retry after receiving a temporary HTTP error.
     pending = client.get(audio, buffered=False)
@@ -201,7 +208,7 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     assert "/single/session/" in response.headers["Location"]
     assert response.headers["Location"].endswith("/item-c/group.mp3")
 
-    ref = {**references[0], "id": "item-c"}
+    ref = {**reference, "id": "item-c"}
     prefetch = _directive(
         "Alexa.Audio.PlayQueue",
         "GetNextItem",
@@ -239,6 +246,76 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     assert b"audio payload" not in expired.data
     assert len(opened) == 1
     expired.close()
+
+
+def test_pause_keeps_one_waiter_and_stop_closes_the_upstream_read(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    A pause can outlast the original song duration. Keep the same request
+    pending until the confirmed playback clock resumes. Once MA starts
+    delivering bytes, Stop must close its socket and discard any unread tail.
+    """
+    now = 1_800_000_000.0
+    monkeypatch.setattr(dashboard_music, "time", lambda: now)
+    monkeypatch.setattr(dashboard_music_http, "sleep", lambda seconds: None)
+    audio, _ = _start_lookahead(client, monkeypatch)
+    source = BytesIO(b"first block" + bytes(32768))
+
+    def open_stream(target: str) -> BytesIO:
+        """Stand in for the MA connection only after the resumed clock allows it."""
+        assert target.endswith("/item-c/group.mp3")
+        assert now > 1_800_000_100.0
+        return source
+
+    monkeypatch.setattr(dashboard_music_http, "_open_stream", open_stream)
+    response = client.get(audio, buffered=False)
+    chunks = iter(response.response)
+    assert next(chunks).startswith(b"ID3")
+
+    report = {
+        "confirmed": True,
+        "title": "Selected track (Extended Mix)",
+        "artist": "Artist",
+        "playlist": "Dashboard Music",
+        "position": 24,
+    }
+    now += 24
+    dashboard_music.observe_playback({**report, "state": "paused", "observed_at": now})
+    now += 70
+    assert not any(next(chunks))
+    assert source.tell() == 0
+
+    now += 10
+    dashboard_music.observe_playback({**report, "state": "playing", "observed_at": now})
+    now += 1
+    assert not any(next(chunks))  # Remainder of the declared tag.
+    assert next(chunks).startswith(b"first block")
+    assert dashboard_music.stop_playback(now)
+    assert list(chunks) == []
+    assert source.closed
+    response.close()
+    assert client.get(audio).status_code == 404
+
+
+def test_disconnected_waiters_release_capacity_for_the_next_request(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    Repeated early requests must leave worker threads free for Stop and
+    other commands. Closing a response before the first audio byte must
+    immediately return its slot so the next client can buffer.
+    """
+    audio, _ = _start_lookahead(client, monkeypatch)
+    waiting = [client.get(audio, buffered=False) for _ in range(3)]
+    assert all(response.status_code == 200 for response in waiting)
+    assert client.get(audio).status_code == 503
+    assert client.head(audio).status_code == 200
+
+    for response in waiting:
+        response.close()
+    with client.get(audio, buffered=False) as retry:
+        assert retry.status_code == 200
 
 
 @mark.parametrize(("position", "advanced"), [(0, False), (15, False), (15, True)])
