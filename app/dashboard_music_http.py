@@ -5,6 +5,8 @@ from http.client import HTTPException, HTTPResponse
 from secrets import compare_digest
 from threading import BoundedSemaphore
 from time import monotonic, sleep
+from urllib.error import HTTPError
+from urllib.parse import urlsplit
 from urllib.request import build_opener
 from uuid import uuid4
 
@@ -45,12 +47,38 @@ def _tag_header() -> bytes:
     return b"ID3\x03\x00\x00" + size + frame
 
 
-def _open_stream(target: str) -> HTTPResponse:
-    """Open only the configured MA stream host, without following redirects."""
+def _stream_source(target: str) -> str:
+    """Keep the MA item path but allow an internal origin for this server hop."""
     base = public_base(get_setting("MA_HOSTNAME", ""))
     if not base or not target.startswith(base + "/single/"):
         raise ValueError("Missing or invalid Music Assistant stream origin.")
-    return build_opener(dashboard_music._NoRedirects()).open(target, timeout=12)
+
+    # The upstream can be behind a proxy that permits an Echo to read MP3s
+    # but rejects a server fetching through its own public address. Neither
+    # the ticket holder nor the queue item can choose the internal origin.
+    local = dashboard_music._option("dashboard_music_stream_origin").rstrip("/")
+    if not local:
+        return target
+
+    origin = urlsplit(local)
+    if (
+        origin.scheme not in ("http", "https")
+        or not origin.hostname
+        or origin.username is not None
+        or origin.password is not None
+        or origin.path
+        or origin.query
+        or origin.fragment
+    ):
+        raise ValueError("Expected a Music Assistant stream origin.")
+    return local + target.removeprefix(base)
+
+
+def _open_stream(target: str) -> HTTPResponse:
+    """Read only the approved stream origin, without following redirects."""
+    return build_opener(dashboard_music._NoRedirects()).open(
+        _stream_source(target), timeout=12
+    )
 
 
 def _stream_successor(ticket: str) -> Iterator[bytes]:
@@ -95,7 +123,8 @@ def _stream_successor(ticket: str) -> Iterator[bytes]:
         # The response has started. End it without leaking a capability URL
         # into logs or appending a diagnostic message to the audio stream.
         dashboard_music.logger.warning(
-            "Alexa successor unavailable (%s)", type(exc).__name__
+            "Alexa successor unavailable (%s)",
+            exc.code if isinstance(exc, HTTPError) else type(exc).__name__,
         )
 
 

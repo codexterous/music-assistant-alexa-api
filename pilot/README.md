@@ -178,8 +178,11 @@ clock reaches the last six seconds. Padding has no duration. The response
 then carries the successor's original Music Assistant MP3 bytes. Requests
 already near the boundary redirect directly to the same MA stream.
 
-This uses the existing public MA stream origin and the current queue session
-for every provider. Waiting does not consume an MA source slot. The add-on
+Set `dashboard_music_stream_origin` to the LAN origin of the Music
+Assistant **stream** server (for example, `http://music.example.lan:8097`)
+to keep the relay's upstream traffic local. An empty value uses the public
+stream origin. Only the relay uses this setting. The Echo never sees the
+local address. Both paths use the same MA session for every provider. Waiting does not consume an MA source slot. The add-on
 limits relays to three threads, leaves five available for control traffic
 and ends a wait after about 17 minutes, including pauses. Stop or a session
 change retires outstanding tickets. Only an actual member observation can

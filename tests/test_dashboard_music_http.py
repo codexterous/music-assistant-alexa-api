@@ -12,7 +12,7 @@ import dashboard_music_http
 from dashboard_music_http import _request_verifier
 from flask.testing import FlaskClient
 from freezegun import freeze_time
-from pytest import MonkeyPatch, mark
+from pytest import MonkeyPatch, mark, raises
 
 GROUP = "music-assistant-group"
 AUTH = ("test-user", "test-password")
@@ -918,3 +918,30 @@ def test_ma_launch_requires_an_alexa_initiate(
 
     assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 503
     assert dashboard_music._playback is None
+
+
+def test_relay_uses_only_the_configured_stream_origins(
+    monkeypatch: MonkeyPatch,
+) -> None:
+    """
+    A public proxy may refuse a server-side read. Use the configured LAN
+    origin for that hop while preserving MA's exact queue and item path.
+    Refuse foreign destinations and embedded credentials before opening a socket.
+    """
+    _configure(monkeypatch)
+    public = "https://streams.example.test"
+    path = "/single/session/group/item/player.mp3?format=mp3"
+    monkeypatch.setenv("DASHBOARD_MUSIC_STREAM_ORIGIN", "")
+    assert dashboard_music_http._stream_source(public + path) == public + path
+
+    local = "http://music.example.test:8097"
+    monkeypatch.setenv("DASHBOARD_MUSIC_STREAM_ORIGIN", local + "/")
+    assert dashboard_music_http._stream_source(public + path) == local + path
+    with raises(ValueError):
+        dashboard_music_http._stream_source(public + ".other.test" + path)
+
+    monkeypatch.setenv(
+        "DASHBOARD_MUSIC_STREAM_ORIGIN", "http://user@music.example.test"
+    )
+    with raises(ValueError):
+        dashboard_music_http._stream_source(public + path)
