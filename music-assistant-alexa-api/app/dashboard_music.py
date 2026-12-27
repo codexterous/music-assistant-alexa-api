@@ -84,13 +84,26 @@ class PrefetchTicket:
 
     playback: Playback
     index: int
+    issued_at: float
     value: str = field(default_factory=lambda: uuid4().hex)
 
 
-# A single ticket is enough for the track after the one MA has started.
-# Use the same ticket on callback retries. A replacement session invalidates
-# previously published tickets even if their Alexa queue ID is unchanged.
-_prefetch_ticket: PrefetchTicket | None = None
+@dataclass(frozen=True)
+class EchoPosition:
+    """Keep the member-confirmed playback clock independent of MA's track."""
+
+    playback: Playback
+    index: int
+    observed_at: float
+    activity: str
+    offset: int
+
+
+# Alexa can move through several items without changing MA's stream session.
+# Tickets remain stable on retries within that session, then expire together.
+_prefetch_generation: Playback | None = None
+_prefetch_tickets: dict[int, PrefetchTicket] = {}
+_confirmed_position: EchoPosition | None = None
 
 
 @dataclass(frozen=True)
@@ -282,28 +295,28 @@ def _prefetch_response(
     reference: Mapping[str, object],
 ) -> dict[str, Any]:
     """Keep Alexa's successor metadata while deferring its audio request."""
-    global _prefetch_ticket
+    global _prefetch_generation
     origin = _prefetch_origin()
-    if (
-        not origin
-        or reference.get("id") != playback.tracks[playback.start_index].alexa_item_id
-    ):
+    index = playback.index_for_item(reference.get("id"))
+    if not origin or index is None or index < playback.start_index:
         return answer
     item = answer["payload"].get("item")
     if item is None:
         return answer
-    next_index = playback.start_index + 1
+    next_index = index + 1
 
     with _state_lock:
         if _playback is not playback:
             return queue_finished()
         # Bind the public URL to this exact snapshot. The request carries no
         # file path or URL that a client could substitute for the next track.
-        if _prefetch_ticket is None or _prefetch_ticket.playback is not playback:
-            _prefetch_ticket = PrefetchTicket(playback, next_index)
-        item["stream"]["uri"] = (
-            f"{origin}/dashboard-music/audio?ticket={_prefetch_ticket.value}"
-        )
+        if _prefetch_generation is not playback:
+            _prefetch_generation = playback
+            _prefetch_tickets.clear()
+        if (ticket := _prefetch_tickets.get(next_index)) is None:
+            ticket = PrefetchTicket(playback, next_index, time())
+            _prefetch_tickets[next_index] = ticket
+        item["stream"]["uri"] = f"{origin}/dashboard-music/audio?ticket={ticket.value}"
     return answer
 
 
@@ -312,12 +325,18 @@ def prefetch_target(value: str) -> tuple[str, int]:
     if not re.fullmatch(r"[a-f0-9]{32}", value):
         return "", 0
     with _state_lock:
-        ticket = _prefetch_ticket
+        ticket = next(
+            (
+                candidate
+                for candidate in _prefetch_tickets.values()
+                if compare_digest(value, candidate.value)
+            ),
+            None,
+        )
         if (
             ticket is None
             or _playback is not ticket.playback
             or monotonic() >= ticket.playback.expires_at
-            or not compare_digest(value, ticket.value)
         ):
             return "", 0
 
@@ -332,17 +351,34 @@ def prefetch_target(value: str) -> tuple[str, int]:
         ):
             return "", 2
 
-        current = ticket.playback.tracks[ticket.playback.start_index]
+        index = ticket.index - 1
+        current = ticket.playback.tracks[index]
+        initial_item = index == ticket.playback.start_index
         clock = time()
-        if _observation is None:
-            elapsed = max(0.0, clock - _initiated_at)
+        confirmed = _confirmed_position
+        position = _observation if initial_item else None
+        if confirmed is not None and confirmed.playback is ticket.playback:
+            if confirmed.index > ticket.index:
+                return "", 0
+            if confirmed.index == ticket.index:
+                # Alexa is playing this successor; retries can reopen it.
+                return ticket.playback.tracks[ticket.index].audio_url, 0
+            if confirmed.index == index:
+                position = (confirmed.observed_at, confirmed.activity, confirmed.offset)
+        if position is None:
+            # Until a member confirms playback, the first signed lookahead
+            # for a later item is the earliest evidence that it has started.
+            elapsed = max(
+                0.0, clock - (_initiated_at if initial_item else ticket.issued_at)
+            )
         else:
-            observed_at, activity, offset = _observation
+            observed_at, activity, offset = position
             if activity == "PAUSED":
                 return "", 5
             elapsed = offset / 1000 + max(0.0, clock - observed_at)
 
-        remaining = current.duration_ms / 1000 - ticket.playback.seek_position - elapsed
+        seek_position = ticket.playback.seek_position if initial_item else 0
+        remaining = current.duration_ms / 1000 - seek_position - elapsed
         if remaining > PREFETCH_LEAD_SECONDS:
             return "", min(10, ceil(remaining - PREFETCH_LEAD_SECONDS))
         return ticket.playback.tracks[ticket.index].audio_url, 0
@@ -360,7 +396,7 @@ def is_target(player_id: str | None) -> bool:
 
 def observe_playback(report: Mapping[str, object]) -> None:
     """Accept a fresh observation of the native group's current MA stream."""
-    global _observation
+    global _confirmed_position, _observation
     state = report.get("state")
     observed_at = report.get("observed_at")
     position = report.get("position")
@@ -383,26 +419,48 @@ def observe_playback(report: Mapping[str, object]) -> None:
             or not _initiated_at
             or observed_at < _initiated_at
             or monotonic() >= playback.expires_at
-            or (_observation and observed_at <= _observation[0])
         ):
             return
 
-        # The observer's position is relative to the track on Alexa. MA still
-        # owns the starting stream, so an offset from a later track cannot be
-        # applied to that stream. The playlist name distinguishes Dashboard
-        # Music from another provider playing the same song on the group.
-        track = playback.tracks[playback.start_index]
         phrase = _option("dashboard_music_handoff_phrase") or "Dashboard Music"
-        if report.get("playlist") != phrase or report.get("title") != track.title:
+        if report.get("playlist") not in (phrase, "Dashboard Music"):
+            return
+
+        # Only a report corroborated by an Echo can identify a successor.
+        # A group-level title alone can be speculative metadata.
+        index = playback.start_index
+        if report.get("confirmed") is True:
+            matches = [
+                item_index
+                for item_index in range(index, len(playback.tracks))
+                if playback.tracks[item_index].title == report.get("title")
+            ]
+            if len(matches) != 1:
+                return
+            index = matches[0]
+        track = playback.tracks[index]
+        if report.get("title") != track.title:
             return
         if len(track.artists) == 1 and report.get("artist") != track.artists[0]:
             return
-
-        _observation = (
+        sample = (
             observed_at,
             "PLAYING" if state == "playing" else "PAUSED",
             min(round(position * 1000), track.duration_ms),
         )
+        if report.get("confirmed") is True and (
+            _confirmed_position is None
+            or _confirmed_position.playback is not playback
+            or observed_at > _confirmed_position.observed_at
+        ):
+            _confirmed_position = EchoPosition(playback, index, *sample)
+
+        # MA still owns its starting item. Do not send the later track's
+        # elapsed time back to MA as though the original stream were playing.
+        if index == playback.start_index and (
+            _observation is None or observed_at > _observation[0]
+        ):
+            _observation = sample
 
 
 def playback_observation() -> dict[str, object]:
