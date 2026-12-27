@@ -327,12 +327,14 @@ def _check_app_basic_auth():
     if ingress_enabled() and ui_path(request.path):
         return Response("Open this page through Home Assistant ingress", 403)
     # Linking checks the PIN or Alexa's client credentials. The two local
-    # playback handlers check Home Assistant's dedicated Bearer token.
+    # playback handlers check Home Assistant's Bearer token. The audio
+    # redirect requires a ticket issued to the current signed Alexa session.
     if request.endpoint in (
         "dashboard_link.authorize",
         "dashboard_link.token",
         "dashboard_music.report_playback",
         "dashboard_music.seek_group",
+        "dashboard_music.prefetch_audio",
     ):
         return None
     # Allow the scoped artwork proxy to be called without app-level auth.

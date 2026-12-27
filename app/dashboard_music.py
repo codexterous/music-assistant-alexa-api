@@ -7,8 +7,9 @@ import os
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
-from math import isfinite
+from math import ceil, isfinite
 from pathlib import Path
+from secrets import compare_digest
 from threading import Event, Lock
 from time import monotonic, time
 from typing import Any
@@ -58,6 +59,9 @@ SKIP_LATE_PUSH_SECONDS = 15.0
 # descriptor cache expires. A newer start still replaces this snapshot.
 SNAPSHOT_LIFETIME = 4 * 3600
 QUEUE_PAGE_SIZE = 500
+# Let Alexa begin buffering close to the actual boundary. Opening the next
+# Spotify track while the current one still needs its source can block both.
+PREFETCH_LEAD_SECONDS = 6
 
 # One worker shares snapshots between MA push and Alexa callback threads.
 # Only a launch acquires _launch_lock. Alexa must be able to read the snapshot
@@ -72,6 +76,21 @@ _initiated_at = 0.0
 _observation: tuple[float, str, int] | None = None
 _launch_started_at = 0.0
 _latest_stop_at = 0.0
+
+
+@dataclass(frozen=True)
+class PrefetchTicket:
+    """Authorize one lookahead URL in one Music Assistant stream session."""
+
+    playback: Playback
+    index: int
+    value: str = field(default_factory=lambda: uuid4().hex)
+
+
+# A single ticket is enough for the track after the one MA has started.
+# Use the same ticket on callback retries. A replacement session invalidates
+# previously published tickets even if their Alexa queue ID is unchanged.
+_prefetch_ticket: PrefetchTicket | None = None
 
 
 @dataclass(frozen=True)
@@ -97,6 +116,7 @@ class SkipRequest:
     item_id: str
     deadline: float
     replacement_id: str = ""
+    seek_position: int = 0
 
 
 _skip_request: SkipRequest | None = None
@@ -226,6 +246,96 @@ def _webhook_id() -> str:
     """Accept a capability token safe to put in the fixed local webhook path."""
     value = _option("dashboard_music_webhook_id")
     return value if re.fullmatch(r"[A-Za-z0-9_-]{32,128}", value) else ""
+
+
+def _prefetch_origin() -> str:
+    """Accept only the configured HTTPS origin of this add-on's public route."""
+    origin = _option("dashboard_music_prefetch_origin")
+    try:
+        parsed = urlsplit(origin)
+    except ValueError:
+        return ""
+    if (
+        _https(origin)
+        and origin.isascii()
+        and parsed.path in ("", "/")
+        and not parsed.query
+        and not parsed.fragment
+    ):
+        return origin.rstrip("/")
+    return ""
+
+
+def _prefetch_response(
+    answer: dict[str, Any],
+    playback: Playback,
+    reference: Mapping[str, object],
+) -> dict[str, Any]:
+    """Keep Alexa's successor metadata while deferring its audio request."""
+    global _prefetch_ticket
+    origin = _prefetch_origin()
+    if (
+        not origin
+        or reference.get("id") != playback.tracks[playback.start_index].alexa_item_id
+    ):
+        return answer
+    item = answer["payload"].get("item")
+    if item is None:
+        return answer
+    next_index = playback.start_index + 1
+
+    with _state_lock:
+        if _playback is not playback:
+            return queue_finished()
+        # Bind the public URL to this exact snapshot. The request carries no
+        # file path or URL that a client could substitute for the next track.
+        if _prefetch_ticket is None or _prefetch_ticket.playback is not playback:
+            _prefetch_ticket = PrefetchTicket(playback, next_index)
+        item["stream"]["uri"] = (
+            f"{origin}/dashboard-music/audio?ticket={_prefetch_ticket.value}"
+        )
+    return answer
+
+
+def prefetch_target(value: str) -> tuple[str, int]:
+    """Resolve an active prefetch ticket, or report seconds until it is ready."""
+    if not re.fullmatch(r"[a-f0-9]{32}", value):
+        return "", 0
+    with _state_lock:
+        ticket = _prefetch_ticket
+        if (
+            ticket is None
+            or _playback is not ticket.playback
+            or monotonic() >= ticket.playback.expires_at
+            or not compare_digest(value, ticket.value)
+        ):
+            return "", 0
+
+        # A seek or skip can rotate the MA stream before Alexa consumes the
+        # callback. Keep the outgoing lookahead idle during that handoff.
+        now = monotonic()
+        replacement = _skip_request
+        if (
+            replacement is not None
+            and replacement.before is ticket.playback
+            and now < replacement.deadline
+        ):
+            return "", 2
+
+        current = ticket.playback.tracks[ticket.playback.start_index]
+        clock = time()
+        if _observation is None:
+            elapsed = max(0.0, clock - _initiated_at)
+        else:
+            observed_at, activity, offset = _observation
+            if activity == "PAUSED":
+                return "", 5
+            elapsed = offset / 1000 + max(0.0, clock - observed_at)
+
+        remaining = current.duration_ms / 1000 - ticket.playback.seek_position - elapsed
+        if remaining > PREFETCH_LEAD_SECONDS:
+            return "", min(10, ceil(remaining - PREFETCH_LEAD_SECONDS))
+        return ticket.playback.tracks[ticket.index].audio_url, 0
 
 
 def enabled() -> bool:
@@ -593,6 +703,7 @@ def _accept_skip_push(payload: Mapping[str, object], stream_url: str) -> bool | 
             start_index=index,
             stream_session=path[1],
             expires_at=now + SNAPSHOT_LIFETIME,
+            seek_position=request.seek_position,
         )
         _search_deadline = 0.0
         _initiated_at = time()
@@ -614,6 +725,7 @@ def _voice_next(
         item_id,
         started + SKIP_BUDGET_SECONDS,
         replacement_id=uuid4().hex if seek_position is not None else "",
+        seek_position=seek_position or 0,
     )
     with _state_lock:
         if (
@@ -806,9 +918,8 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
     header = obj(directive.get("header"))
     user = user_id(payload)
     operation = header.get("namespace"), header.get("name")
-    explicit_next = operation == (AUDIO_QUEUE, "GetNextItem") and (
-        payload.get("isUserInitiated") is True
-    )
+    next_item = operation == (AUDIO_QUEUE, "GetNextItem")
+    explicit_next = next_item and payload.get("isUserInitiated") is True
     with _state_lock:
         retired = _retired_queue
         if retired and operation == (AUDIO_QUEUE, "GetNextItem"):
@@ -889,5 +1000,9 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             seek_answer
             if seek_answer is not None
             else _voice_next(directive, playback, playback.tracks[index].item_id)
+        )
+    if next_item:
+        return _prefetch_response(
+            answer, playback, obj(payload.get("currentItemReference"))
         )
     return answer

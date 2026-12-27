@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timedelta
 from threading import Event
+from urllib.parse import urlsplit
 
 import dashboard_music
 from dashboard_music_http import _request_verifier
@@ -63,6 +64,7 @@ def _configure(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard_music, "_skip_request", None)
     monkeypatch.setattr(dashboard_music, "_seek_request", None)
     monkeypatch.setattr(dashboard_music, "_seek_callbacks", {})
+    monkeypatch.setattr(dashboard_music, "_prefetch_ticket", None)
 
 
 def _push(player_id: str = GROUP, launch: bool = True) -> dict[str, object]:
@@ -101,6 +103,66 @@ async def _read_queue(queue_id: str) -> list[dict[str, object]]:
     """Return the existing group queue at the external MA API boundary."""
     assert queue_id == GROUP
     return ITEMS
+
+
+def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    Alexa can learn the successor's metadata early. Its audio URL redirects
+    to MA only near the end of the current item. A new stream session revokes
+    the old URL so a late fetch cannot compete with the new track or a seek.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(_request_verifier, "verify", lambda *args: None)
+    monkeypatch.setenv("DASHBOARD_MUSIC_PREFETCH_ORIGIN", "https://skill.example.test")
+    references: list[dict[str, str]] = []
+    now = 1_800_000_000.0
+    monkeypatch.setattr(dashboard_music, "time", lambda: now)
+
+    def dispatch() -> None:
+        """Start the actual native queue through the signed HTTP handler."""
+        search = client.post(SKILL_PATH, json=_search()).json
+        content_id = search["payload"]["content"]["id"]
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content_id}
+        )
+        playback = client.post(SKILL_PATH, json=initiate).json["payload"][
+            "playbackMethod"
+        ]
+        references.append(
+            {"contentId": content_id, "queueId": playback["id"], "id": "item-b"}
+        )
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+    assert client.get("/dashboard-music/audio").status_code == 404
+    payload = {"currentItemReference": references[0], "isUserInitiated": False}
+    prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", payload)
+    item = client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]
+    assert item["id"] == "item-c"
+    uri = urlsplit(item["stream"]["uri"])
+    assert uri.netloc == "skill.example.test"
+    assert uri.path == "/dashboard-music/audio"
+    audio = uri.path + "?" + uri.query
+    retry = client.get(audio)
+    assert retry.status_code == 503
+    assert retry.headers["Retry-After"] == "10"
+    assert "Location" not in retry.headers
+
+    now += 24
+    assert client.head(audio).status_code == 503
+    now += 1
+    response = client.get(audio)
+    assert response.status_code == 307
+    assert response.headers["Cache-Control"] == "private, no-store"
+    assert "/single/session/" in response.headers["Location"]
+    assert response.headers["Location"].endswith("/item-c/group.mp3")
+
+    replacement = {**_push(), "streamUrl": START.replace("/session/", "/changed/")}
+    assert client.post(PUSH_PATH, auth=AUTH, json=replacement).status_code == 200
+    assert client.get(audio).status_code == 404
 
 
 @mark.parametrize("position", [0, 15])

@@ -7,13 +7,28 @@ from ask_sdk_webservice_support.verifier import RequestVerifier, VerificationExc
 import dashboard_music
 import dashboard_link
 from dashboard_music_queue import obj
-from flask import Blueprint, Response, jsonify, request
+from flask import Blueprint, Response, jsonify, redirect, request
 
 # The proxy can strip its mount prefix. Both exact paths belong to the native
 # handler, independently of the custom skill used by individual Echoes.
 MUSIC_SKILL_PATHS = ("/dashboard-music", "/ma-alexa-skill/dashboard-music")
 music_skill = Blueprint("dashboard_music", __name__)
 _request_verifier = RequestVerifier()
+
+
+@music_skill.get("/dashboard-music/audio")
+def prefetch_audio() -> Response:
+    """Release a capability URL only when prefetch can use the source safely."""
+    target, retry = dashboard_music.prefetch_target(request.args.get("ticket", ""))
+    if target:
+        response = redirect(target, 307)
+    elif retry:
+        response = Response(status=503, headers={"Retry-After": str(retry)})
+    else:
+        response = Response(status=404)
+    response.headers["Cache-Control"] = "private, no-store"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
 
 
 def _authorized_home_assistant() -> bool:

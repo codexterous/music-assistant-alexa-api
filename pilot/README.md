@@ -165,6 +165,20 @@ queue, so later Next prefetches get a clean end-of-queue response. The Home
 Assistant automation sends MA Stop only when a spoken Stop successfully retired
 that queue. Pause reports keep the current queue available for Resume.
 
+### Defer speculative audio requests
+
+Set `dashboard_music_prefetch_origin` to the existing public HTTPS origin of
+the Alexa add-on. Allow only GET and HEAD to `/dashboard-music/audio` on that
+origin. The redirect requires a short URL ticket issued to the active signed
+Alexa queue. A seek, skip, stop, or replacement invalidates the old ticket.
+The add-on returns the next item's metadata immediately and redirects its
+audio request to Music Assistant near the end of the current track. Early
+requests receive a temporary 503 with a Retry-After header. Explicit Next
+continues to request the replacement stream directly.
+
+Keep the origin empty until the path is reachable externally. An unauthenticated
+request with no valid ticket should return HTTP 404 even when the path is open.
+
 ### Seek inside the running group queue
 
 Home Assistant reserves the observed track and a position in seconds with
