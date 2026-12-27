@@ -174,7 +174,9 @@ Alexa queue. A seek, skip, stop, or replacement invalidates the old ticket.
 The add-on returns the next item's metadata immediately and redirects its
 audio request to Music Assistant near the end of the current track. Early
 requests receive a temporary 503 with a Retry-After header. Explicit Next
-continues to request the replacement stream directly.
+continues to request the replacement stream directly. Member-confirmed
+position reports let the add-on schedule lookahead for subsequent songs even
+while Music Assistant still reports the first item in that session.
 
 Keep the origin empty until the path is reachable externally. An unauthenticated
 request with no valid ticket should return HTTP 404 even when the path is open.

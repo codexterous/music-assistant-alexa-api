@@ -64,7 +64,9 @@ def _configure(monkeypatch: MonkeyPatch) -> None:
     monkeypatch.setattr(dashboard_music, "_skip_request", None)
     monkeypatch.setattr(dashboard_music, "_seek_request", None)
     monkeypatch.setattr(dashboard_music, "_seek_callbacks", {})
-    monkeypatch.setattr(dashboard_music, "_prefetch_ticket", None)
+    monkeypatch.setattr(dashboard_music, "_prefetch_generation", None)
+    monkeypatch.setattr(dashboard_music, "_prefetch_tickets", {})
+    monkeypatch.setattr(dashboard_music, "_confirmed_position", None)
 
 
 def _push(player_id: str = GROUP, launch: bool = True) -> dict[str, object]:
@@ -112,9 +114,19 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     Alexa can learn the successor's metadata early. Its audio URL redirects
     to MA only near the end of the current item. A new stream session revokes
     the old URL so a late fetch cannot compete with the new track or a seek.
+    Once Alexa advances, a confirmed report controls the later track's
+    prefetch timing without changing MA's original playback position.
     """
     _configure(monkeypatch)
-    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+
+    async def longer_queue(queue_id: str) -> list[dict[str, object]]:
+        """Keep another track available after a natural advance."""
+        return [
+            *await _read_queue(queue_id),
+            {"queue_item_id": "item-d", "name": "Following track", "duration": 40},
+        ]
+
+    monkeypatch.setattr(dashboard_music, "_queue_items", longer_queue)
     monkeypatch.setattr(_request_verifier, "verify", lambda *args: None)
     monkeypatch.setenv("DASHBOARD_MUSIC_PREFETCH_ORIGIN", "https://skill.example.test")
     references: list[dict[str, str]] = []
@@ -160,9 +172,38 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     assert "/single/session/" in response.headers["Location"]
     assert response.headers["Location"].endswith("/item-c/group.mp3")
 
+    ref = {**references[0], "id": "item-c"}
+    prefetch = _directive(
+        "Alexa.Audio.PlayQueue",
+        "GetNextItem",
+        {
+            "currentItemReference": ref,
+            "isUserInitiated": False,
+        },
+    )
+    item = client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]
+    uri = urlsplit(item["stream"]["uri"])
+    later_audio = uri.path + "?" + uri.query
+    assert client.get(later_audio).status_code == 503
+    dashboard_music.observe_playback(
+        {
+            "confirmed": True,
+            "state": "playing",
+            "title": "Upcoming track (Acoustic)",
+            "playlist": "Dashboard Music",
+            "position": 36,
+            "observed_at": now,
+        }
+    )
+    response = client.get(later_audio)
+    assert response.status_code == 307
+    assert response.headers["Location"].endswith("/item-d/group.mp3")
+    assert dashboard_music.playback_observation() == {"current": False}
+
     replacement = {**_push(), "streamUrl": START.replace("/session/", "/changed/")}
     assert client.post(PUSH_PATH, auth=AUTH, json=replacement).status_code == 200
     assert client.get(audio).status_code == 404
+    assert client.get(later_audio).status_code == 404
 
 
 @mark.parametrize(("position", "advanced"), [(0, False), (15, False), (15, True)])
