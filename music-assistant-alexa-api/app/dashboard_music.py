@@ -127,6 +127,7 @@ class SeekRequest:
     """Own one dashboard position until Alexa asks for the replacement stream."""
 
     before: Playback
+    index: int
     position: int
     deadline: float
     token: str = field(default_factory=lambda: uuid4().hex)
@@ -155,25 +156,34 @@ def reserve_seek(commands: Mapping[str, object]) -> tuple[int, str]:
     with _state_lock:
         playback = _playback
         now = monotonic()
-        if (
-            playback is None
-            or not _initiated.is_set()
-            or now >= playback.expires_at
-            or playback.start_index + 1 >= len(playback.tracks)
-        ):
+        if playback is None or not _initiated.is_set() or now >= playback.expires_at:
             return 409, ""
 
         # The name published by Alexa can briefly be the name of the skill.
         # Require the exact track too, so another provider cannot use this seek.
         labels = {_option("dashboard_music_handoff_phrase"), "Dashboard Music"}
         labels.discard("")
-        track = playback.tracks[playback.start_index]
         playlist = commands.get("playlist")
+        title = commands.get("title")
+        if not isinstance(playlist, str) or playlist not in labels:
+            return 409, ""
+
+        # Alexa can play a prefetched successor while MA reports the earlier
+        # track. Find a unique candidate in this queue and confirm its identity
+        # against the signed Alexa item reference before changing the stream.
+        index = playback.start_index
+        if playback.tracks[index].title != title:
+            matches = [
+                item_index
+                for item_index in range(index + 1, len(playback.tracks))
+                if playback.tracks[item_index].title == title
+            ]
+            if len(matches) != 1:
+                return 409, ""
+            index = matches[0]
         if (
-            not isinstance(playlist, str)
-            or playlist not in labels
-            or commands.get("title") != track.title
-            or position * 1000 >= track.duration_ms
+            index + 1 >= len(playback.tracks)
+            or position * 1000 >= playback.tracks[index].duration_ms
         ):
             return 409, ""
 
@@ -197,7 +207,7 @@ def reserve_seek(commands: Mapping[str, object]) -> tuple[int, str]:
             return 423, ""
 
         _seek_request = SeekRequest(
-            playback, int(position), now + SEEK_CALLBACK_SECONDS
+            playback, index, int(position), now + SEEK_CALLBACK_SECONDS
         )
         return 202, _seek_request.token
 
@@ -614,7 +624,10 @@ def _dispatch() -> None:
 
 
 async def _play_replacement(
-    queue_id: str, item_id: str, seek_position: int | None = None
+    queue_id: str,
+    item_id: str,
+    seek_position: int | None = None,
+    seek_from_item: str | None = None,
 ) -> None:
     """Ask the current MA queue to release its stream and play a specific item."""
     server_url = get_env_secret("MA_API_URL")
@@ -632,9 +645,10 @@ async def _play_replacement(
             raise ValueError("The Music Assistant queue already stopped.")
 
         if seek_position is not None:
-            # Alexa confirmed the old item. MA may have since moved on. Do not
-            # seek a different track or restart the previous item in that case.
-            if obj(queue.get("current_item")).get("queue_item_id") != item_id:
+            # MA can report either the confirmed track or the preceding item
+            # from this snapshot. An unrelated current item superseded the seek.
+            current = obj(queue.get("current_item")).get("queue_item_id")
+            if current is None or current not in (item_id, seek_from_item):
                 raise ValueError("The Music Assistant queue already changed tracks.")
             await client.send_command(
                 "player_queues/play_index",
@@ -745,6 +759,13 @@ def _voice_next(
         async with asyncio.timeout(max(0, request.deadline - monotonic())):
             if seek_position is None:
                 await _play_replacement(_player(), item_id)
+            elif before.tracks[before.start_index].item_id != item_id:
+                await _play_replacement(
+                    _player(),
+                    item_id,
+                    seek_position,
+                    before.tracks[before.start_index].item_id,
+                )
             else:
                 await _play_replacement(_player(), item_id, seek_position)
 
@@ -797,17 +818,12 @@ def _seek_next(
     """Consume a reserved seek only from an explicit Next on the current item."""
     message_id = obj(directive.get("header")).get("messageId")
     reference = obj(obj(directive.get("payload")).get("currentItemReference"))
-    track = playback.tracks[playback.start_index]
     with _state_lock:
         if (reply := _seek_reply(message_id, playback)) is not None:
             return reply
 
         seek = _seek_request
-        if (
-            seek is None
-            or seek.before is not playback
-            or reference.get("id") != track.alexa_item_id
-        ):
+        if seek is None or seek.before is not playback:
             return None
         if monotonic() >= seek.deadline:
             # A delayed response to HA's command must not advance to another
@@ -817,6 +833,16 @@ def _seek_next(
             return None
         if not isinstance(message_id, str) or not message_id or seek.message_id:
             return error("INTERNAL_ERROR", "The seek is in progress.")
+
+        track = playback.tracks[seek.index]
+        if reference.get("id") != track.alexa_item_id:
+            # A transition raced the dashboard click. Consuming the callback
+            # as an ordinary Next would advance a different song.
+            seek.result = error(
+                "ITEM_NOT_FOUND", "The group changed tracks before seeking."
+            )
+            seek.complete.set()
+            return seek.result
 
         seek.message_id = message_id
         if len(_seek_callbacks) == SEEK_CALLBACK_HISTORY:
