@@ -74,6 +74,7 @@ class Playback:
     expires_at: float
     stream_session: str = ""
     queue_id: str = ""
+    seek_position: int = 0
 
     @property
     def alexa_queue_id(self) -> str:
