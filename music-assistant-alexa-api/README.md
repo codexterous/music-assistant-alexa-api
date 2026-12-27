@@ -177,6 +177,8 @@ requests receive a temporary 503 with a Retry-After header. Explicit Next
 continues to request the replacement stream directly. Member-confirmed
 position reports let the add-on schedule lookahead for subsequent songs even
 while Music Assistant still reports the first item in that session.
+Signed Previous resolves the predecessor from Alexa's current item ID and
+opens a new Music Assistant stream in the same Alexa queue.
 
 Keep the origin empty until the path is reachable externally. An unauthenticated
 request with no valid ticket should return HTTP 404 even when the path is open.
