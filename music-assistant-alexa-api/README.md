@@ -195,7 +195,14 @@ request with no valid ticket should return HTTP 404 even when the path is open.
 
 ### Seek inside the running group queue
 
-Home Assistant reserves the observed track and a position in seconds with
+Home Assistant sends the requested position, the observed track duration
+in seconds and the skill playlist label. The song title is display metadata.
+The add-on reserves Alexa's signed current item ID, then verifies it again
+on the explicit Next callback. A queue change invalidates the reservation.
+The first item comes from Initiate. Later items use the current reference
+on GetNextItem, never the successor being offered for buffering.
+
+Reserve the seek with
 local `POST /dashboard-music/seek` using the same Bearer credential. After a
 reservation, HA sends native Next to the group. The signed user-initiated
 callback returns a fresh Alexa item ID and the replacement Music Assistant
