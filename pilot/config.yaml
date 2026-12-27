@@ -1,6 +1,6 @@
 # https://developers.home-assistant.io/docs/add-ons/configuration#add-on-config
 name: Music Assistant Alexa API
-version: "2026.12.2.26"
+version: "2026.12.2.27"
 # Supervisor keys the installed app, pairings and private data by this slug.
 slug: ma_alexa_api_pilot
 description: Play Music Assistant on individual Echo devices and Alexa speaker groups.

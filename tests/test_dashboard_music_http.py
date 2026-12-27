@@ -3,10 +3,12 @@
 import asyncio
 from collections.abc import Mapping
 from datetime import datetime, timedelta
+from io import BytesIO
 from threading import Event
 from urllib.parse import urlsplit
 
 import dashboard_music
+import dashboard_music_http
 from dashboard_music_http import _request_verifier
 from flask.testing import FlaskClient
 from freezegun import freeze_time
@@ -111,8 +113,8 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
     """
-    Alexa can learn the successor's metadata early. Its audio URL redirects
-    to MA only near the end of the current item. A new stream session revokes
+    Alexa fetches the next song once. The early GET must stay successful
+    without reading from MA until the current song has buffered its tail. A new stream session revokes
     the old URL so a late fetch cannot compete with the new track or a seek.
     Once Alexa advances, a confirmed report controls the later track's
     prefetch timing without changing MA's original playback position.
@@ -158,17 +160,44 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     assert uri.netloc == "skill.example.test"
     assert uri.path == "/dashboard-music/audio"
     audio = uri.path + "?" + uri.query
-    retry = client.get(audio)
-    assert retry.status_code == 503
-    assert retry.headers["Retry-After"] == "10"
-    assert "Location" not in retry.headers
+    # Advance the clock between chunks to model one long-lived request.
+    # The real Echo did not retry after receiving a temporary HTTP error.
+    pending = client.get(audio, buffered=False)
+    assert pending.status_code == 200
+    assert pending.mimetype == "audio/mpeg"
+    assert "Location" not in pending.headers
+    assert client.head(audio).status_code == 200
+    chunks = iter(pending.response)
+    header = next(chunks)
+    assert header.startswith(b"ID3")
+    tag_size = 0
+    for octet in header[6:10]:
+        assert octet < 128
+        tag_size = tag_size * 128 + octet
 
+    opened: list[str] = []
+
+    def open_stream(target: str) -> BytesIO:
+        """Record the first upstream read and supply an opaque MP3 payload."""
+        opened.append(target)
+        return BytesIO(b"audio payload")
+
+    monkeypatch.setattr(dashboard_music_http, "_open_stream", open_stream)
+    monkeypatch.setattr(dashboard_music_http, "sleep", lambda seconds: None)
     now += 24
-    assert client.head(audio).status_code == 503
+    padding = next(chunks)
+    assert not opened
+
     now += 1
+    body = header + padding + b"".join(chunks)
+    assert body[10 + tag_size :] == b"audio payload"
+    assert len(opened) == 1
+    assert opened[0].endswith("/item-c/group.mp3")
+    pending.close()
+
     response = client.get(audio)
     assert response.status_code == 307
-    assert response.headers["Cache-Control"] == "private, no-store"
+    assert response.headers["Cache-Control"] == "private, no-store, no-transform"
     assert "/single/session/" in response.headers["Location"]
     assert response.headers["Location"].endswith("/item-c/group.mp3")
 
@@ -184,7 +213,8 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     item = client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]
     uri = urlsplit(item["stream"]["uri"])
     later_audio = uri.path + "?" + uri.query
-    assert client.get(later_audio).status_code == 503
+    expired = client.get(later_audio, buffered=False)
+    assert expired.status_code == 200
     dashboard_music.observe_playback(
         {
             "confirmed": True,
@@ -204,6 +234,11 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     assert client.post(PUSH_PATH, auth=AUTH, json=replacement).status_code == 200
     assert client.get(audio).status_code == 404
     assert client.get(later_audio).status_code == 404
+
+    # No read from the previous session may outlive the replacement.
+    assert b"audio payload" not in expired.data
+    assert len(opened) == 1
+    expired.close()
 
 
 @mark.parametrize(("position", "advanced"), [(0, False), (15, False), (15, True)])
