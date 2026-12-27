@@ -319,23 +319,52 @@ def test_disconnected_waiters_release_capacity_for_the_next_request(
         assert retry.status_code == 200
 
 
-@mark.parametrize(("position", "advanced"), [(0, False), (15, False), (15, True)])
+@mark.parametrize(
+    ("position", "advanced", "numeric_title"),
+    [
+        (0, False, False),
+        (15, False, False),
+        (15, True, False),
+        (183, True, True),
+        (175, True, True),
+    ],
+)
 def test_group_seek_replaces_the_current_stream_in_the_active_queue(
-    client: FlaskClient, monkeypatch: MonkeyPatch, position: int, advanced: bool
+    client: FlaskClient,
+    monkeypatch: MonkeyPatch,
+    position: int,
+    advanced: bool,
+    numeric_title: bool,
 ) -> None:
     """
     An authorized HA seek waits for an explicit signed Next. The replacement
     has a distinct Alexa item ID but plays the same MA track in the same queue.
     Alexa retries receive that same replacement, and it can still prefetch
     its ordinary successor by referencing the new ID. If Alexa already
-    advanced, its signed reference authorizes seeking the successor.
+    advanced, its signed reference authorizes seeking the successor. Both
+    recorded seeks on "17" must preserve its numeric caption as display
+    text and send only the new item's ID and position to MA.
     """
     _configure(monkeypatch)
+    duration = 42 if advanced else 31
+    expected = (
+        "Upcoming track (Acoustic)" if advanced else "Selected track (Extended Mix)"
+    )
+    if numeric_title:
+        duration = 196
+        expected = "17"
 
     async def seek_queue(queue_id: str) -> list[dict[str, object]]:
         """Keep a successor available after Alexa moves past MA's track."""
+        items = list(await _read_queue(queue_id))
+        if numeric_title:
+            items[2] = {
+                "queue_item_id": "item-c",
+                "name": expected,
+                "duration": duration,
+            }
         return [
-            *await _read_queue(queue_id),
+            *items,
             {"queue_item_id": "item-d", "name": "Later track", "duration": 95},
         ]
 
@@ -380,6 +409,7 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
     monkeypatch.setattr(dashboard_music, "_play_replacement", replace_stream)
     assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+
     # The signed current reference anchors the reservation even when MA
     # still reports the earlier song. No title goes into the seek command.
     ref = {"currentItemReference": references[0]}
@@ -389,7 +419,7 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
         == next_item
     )
     seek = {
-        "duration": 42 if advanced else 31,
+        "duration": duration,
         "playlist": "Dashboard Music",
         "position": position,
     }
@@ -412,9 +442,6 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     callback["header"]["messageId"] = "same-signed-request"
     replacement = client.post(SKILL_PATH, json=callback).json["payload"]["item"]
     assert replacement["id"] != references[0]["id"]
-    expected = (
-        "Upcoming track (Acoustic)" if advanced else "Selected track (Extended Mix)"
-    )
     assert replacement["metadata"]["name"]["display"] == expected
     assert replacement["stream"]["offsetInMilliseconds"] == 0
     assert "/seek-session/" in replacement["stream"]["uri"]
