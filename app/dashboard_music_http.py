@@ -187,7 +187,7 @@ def seek_group() -> Response | tuple[Response, int]:
 
 @music_skill.post("/dashboard-music/playback-state")
 def report_playback() -> Response:
-    """Accept playback observations from the local Home Assistant automation."""
+    """Receive local playback reports or answer HA's read-only session check."""
     if not _authorized_home_assistant():
         return Response(status=403)
 
@@ -195,6 +195,9 @@ def report_playback() -> Response:
     report = request.get_json(silent=True)
     if not isinstance(report, dict):
         return Response(status=400)
+
+    if report.get("state") == "session":
+        return jsonify({"active": dashboard_music.has_active_session()})
 
     if report.get("state") == "stopped":
         stopped = dashboard_music.stop_playback(report.get("observed_at"))

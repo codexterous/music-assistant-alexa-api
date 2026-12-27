@@ -837,6 +837,49 @@ def test_explicit_stop_retires_the_native_queue(
         assert dashboard_music._playback is not None
 
 
+def test_session_status_distinguishes_pause_from_lost_queue(
+    client: FlaskClient, monkeypatch: MonkeyPatch
+) -> None:
+    """
+    A paused Echo keeps its title when the add-on restarts or its queue
+    expires. HA must see that the session is gone, but a live queue stays
+    resumable even if it has no fresh position report. Checking the session
+    must not move the playback clock or extend the snapshot's lifetime.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setenv("DASHBOARD_MUSIC_REPORT_TOKEN", "r" * 48)
+    path = "/dashboard-music/playback-state"
+    headers = {"Authorization": "Bearer " + "r" * 48}
+    query = {"state": "session"}
+
+    def active() -> bool:
+        """Read session ownership through the same local route HA uses."""
+        reply = client.post(path, headers=headers, json=query)
+        assert reply.status_code == 200
+        return reply.json["active"]
+
+    assert client.post(path, json=query).status_code == 403
+    assert active() is False
+    with freeze_time("2026-12-27T05:00:00Z", real_asyncio=True) as clock:
+        _start_lookahead(client, monkeypatch)
+        assert active() is True
+        dashboard_music.observe_playback(
+            {
+                "state": "paused",
+                "position": 12,
+                "title": "Selected track (Extended Mix)",
+                "playlist": "Dashboard Music",
+                "artist": "Artist",
+                "observed_at": datetime.now().timestamp(),
+            }
+        )
+        clock.tick(timedelta(seconds=dashboard_music.SNAPSHOT_LIFETIME - 1))
+        assert active() is True
+        assert dashboard_music.playback_observation()["offsetMs"] == 12000
+        clock.tick(timedelta(seconds=1))
+        assert active() is False
+
+
 def test_ambiguous_webhook_failure_discards_the_pending_launch(
     client: FlaskClient, monkeypatch: MonkeyPatch
 ) -> None:
