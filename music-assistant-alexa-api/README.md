@@ -171,12 +171,19 @@ Set `dashboard_music_prefetch_origin` to the existing public HTTPS origin of
 the Alexa add-on. Allow only GET and HEAD to `/dashboard-music/audio` on that
 origin. The redirect requires a short URL ticket issued to the active signed
 Alexa queue. A seek, skip, stop, or replacement invalidates the old ticket.
-The add-on returns the next item's metadata immediately and redirects its
-audio request to Music Assistant near the end of the current track. Early
-requests receive a temporary 503 with a Retry-After header. Explicit Next
-continues to request the replacement stream directly. Member-confirmed
-position reports let the add-on schedule lookahead for subsequent songs even
-while Music Assistant still reports the first item in that session.
+Alexa often fetches the next song only once, immediately after playback
+starts. An HTTP error here can end the entire queue. The add-on keeps that
+GET open with a single ID3v2.3 tag, trickling its padding until the Echo
+clock reaches the last six seconds. Padding has no duration. The response
+then carries the successor's original Music Assistant MP3 bytes. Requests
+already near the boundary redirect directly to the same MA stream.
+
+This uses the existing public MA stream origin and the current queue session
+for every provider. Waiting does not consume an MA source slot. The add-on
+limits relays to three threads, leaves five available for control traffic
+and ends a wait after about 17 minutes, including pauses. Stop or a session
+change retires outstanding tickets. Only an actual member observation can
+confirm that Alexa started playing a prefetched item.
 Signed Previous resolves the predecessor from Alexa's current item ID and
 opens a new Music Assistant stream in the same Alexa queue.
 
@@ -204,8 +211,8 @@ the requested item in a new stream session. This lets single-stream sources
 such as Spotify Soloist release the outgoing track first. The replacement
 push updates stream URLs and IDs in the existing Alexa queue and skips the
 launch routine. If MA takes too long to prepare the replacement, the callback
-returns an error and rejects the late push. Alexa's automatic prefetch can
-still time out while Soloist is occupied with the current track.
+returns an error and rejects the late push. An unavailable source or an expired
+lookahead can still interrupt playback.
 
 ### Position after a dashboard seek
 

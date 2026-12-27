@@ -1,13 +1,20 @@
 """Receive Amazon-signed Music Skill directives for speaker groups."""
 
+from collections.abc import Iterator
+from http.client import HTTPException, HTTPResponse
 from secrets import compare_digest
+from threading import BoundedSemaphore
+from time import monotonic, sleep
+from urllib.request import build_opener
 from uuid import uuid4
 
-from ask_sdk_webservice_support.verifier import RequestVerifier, VerificationException
-import dashboard_music
 import dashboard_link
+import dashboard_music
+from app_settings import get_setting
+from ask_sdk_webservice_support.verifier import RequestVerifier, VerificationException
 from dashboard_music_queue import obj
 from flask import Blueprint, Response, jsonify, redirect, request
+from public_urls import public_base
 
 # The proxy can strip its mount prefix. Both exact paths belong to the native
 # handler, independently of the custom skill used by individual Echoes.
@@ -16,17 +23,100 @@ music_skill = Blueprint("dashboard_music", __name__)
 _request_verifier = RequestVerifier()
 
 
+# Gunicorn has eight threads. Allow the current song, its successor and one
+# closing connection to overlap without blocking control or status callbacks.
+_stream_slots = BoundedSemaphore(3)
+
+# A single ID3v2.3 tag lets us start a valid MP3 response immediately. Its
+# zero padding is metadata, so waiting never inserts silence into the track.
+# 512 bytes every two seconds covers about 17 minutes, including pauses.
+_TAG_BYTES = 256 * 1024
+_PADDING_CHUNK = 512
+_POLL_SECONDS = 2
+
+
+def _tag_header() -> bytes:
+    """Describe the encoder and reserve the rest of the tag for padding."""
+    # ID3v2.3 sizes use four 7-bit bytes for the tag body (excluding its
+    # ten-byte header), but a normal big-endian size for each frame.
+    size = bytes((_TAG_BYTES >> shift) & 0x7F for shift in (21, 14, 7, 0))
+    encoder = b"\x00Music Assistant"  # The first byte selects Latin-1.
+    frame = b"TENC" + len(encoder).to_bytes(4, "big") + b"\x00\x00" + encoder
+    return b"ID3\x03\x00\x00" + size + frame
+
+
+def _open_stream(target: str) -> HTTPResponse:
+    """Open only the configured MA stream host, without following redirects."""
+    base = public_base(get_setting("MA_HOSTNAME", ""))
+    if not base or not target.startswith(base + "/single/"):
+        raise ValueError("Missing or invalid Music Assistant stream origin.")
+    return build_opener(dashboard_music._NoRedirects()).open(target, timeout=12)
+
+
+def _stream_successor(ticket: str) -> Iterator[bytes]:
+    """Wait on Alexa's original GET, then relay MA's MP3 without re-encoding."""
+    started = monotonic()
+    header = _tag_header()
+    yield header
+    padding = _TAG_BYTES + 10 - len(header)
+
+    # Each check revalidates the session and accounts for Pause. No lock
+    # spans a sleep, a socket read or a write to an Echo. A disconnected
+    # client closes the generator, including any upstream response it owns.
+    while True:
+        target, retry = dashboard_music.prefetch_target(ticket)
+        if target:
+            break
+        if not retry:
+            return
+        if padding < _PADDING_CHUNK:
+            dashboard_music.logger.warning("Alexa lookahead exceeded its wait budget")
+            return
+        yield bytes(_PADDING_CHUNK)
+        padding -= _PADDING_CHUNK
+        sleep(min(retry, _POLL_SECONDS))
+
+    # Complete the metadata now so the very next byte is MA's first byte.
+    yield bytes(padding)
+    try:
+        with _open_stream(target) as source:
+            first = True
+            while chunk := source.read1(16384):
+                if not dashboard_music.prefetch_active(ticket):
+                    return
+                if first:
+                    dashboard_music.logger.info(
+                        "Alexa successor audio ready after %.2fs", monotonic() - started
+                    )
+                    first = False
+                yield chunk
+            dashboard_music.logger.info("Alexa successor stream complete")
+    except (OSError, HTTPException, ValueError) as exc:
+        # The response has started. End it without leaking a capability URL
+        # into logs or appending a diagnostic message to the audio stream.
+        dashboard_music.logger.warning(
+            "Alexa successor unavailable (%s)", type(exc).__name__
+        )
+
+
 @music_skill.get("/dashboard-music/audio")
 def prefetch_audio() -> Response:
-    """Release a capability URL only when prefetch can use the source safely."""
-    target, retry = dashboard_music.prefetch_target(request.args.get("ticket", ""))
+    """Honor a single speculative GET even when the source is still busy."""
+    ticket = request.args.get("ticket", "")
+    target, retry = dashboard_music.prefetch_target(ticket)
     if target:
         response = redirect(target, 307)
-    elif retry:
-        response = Response(status=503, headers={"Retry-After": str(retry)})
-    else:
+    elif not retry:
         response = Response(status=404)
-    response.headers["Cache-Control"] = "private, no-store"
+    elif request.method == "HEAD":
+        response = Response(mimetype="audio/mpeg")
+        response.automatically_set_content_length = False
+    elif _stream_slots.acquire(blocking=False):
+        response = Response(_stream_successor(ticket), mimetype="audio/mpeg")
+        response.call_on_close(_stream_slots.release)
+    else:
+        response = Response(status=503, headers={"Retry-After": "2"})
+    response.headers["Cache-Control"] = "private, no-store, no-transform"
     response.headers["Referrer-Policy"] = "no-referrer"
     return response
 

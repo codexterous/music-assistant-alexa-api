@@ -321,24 +321,35 @@ def _prefetch_response(
     return answer
 
 
+def _active_ticket(value: str) -> PrefetchTicket | None:
+    """Resolve a capability only in the live session under the caller's lock."""
+    if _playback is None or monotonic() >= _playback.expires_at:
+        return None
+    if _prefetch_generation is not _playback or not re.fullmatch(
+        r"[a-f0-9]{32}", value
+    ):
+        return None
+    return next(
+        (
+            ticket
+            for ticket in _prefetch_tickets.values()
+            if compare_digest(value, ticket.value)
+        ),
+        None,
+    )
+
+
+def prefetch_active(value: str) -> bool:
+    """Stop relaying a retired session without reapplying the startup delay."""
+    with _state_lock:
+        return _active_ticket(value) is not None
+
+
 def prefetch_target(value: str) -> tuple[str, int]:
     """Resolve an active prefetch ticket, or report seconds until it is ready."""
-    if not re.fullmatch(r"[a-f0-9]{32}", value):
-        return "", 0
     with _state_lock:
-        ticket = next(
-            (
-                candidate
-                for candidate in _prefetch_tickets.values()
-                if compare_digest(value, candidate.value)
-            ),
-            None,
-        )
-        if (
-            ticket is None
-            or _playback is not ticket.playback
-            or monotonic() >= ticket.playback.expires_at
-        ):
+        ticket = _active_ticket(value)
+        if ticket is None:
             return "", 0
 
         # A seek or skip can rotate the MA stream before Alexa consumes the
