@@ -186,7 +186,9 @@ local `POST /dashboard-music/seek` using the same Bearer credential. After a
 reservation, HA sends native Next to the group. The signed user-initiated
 callback returns a fresh Alexa item ID and the replacement Music Assistant
 stream for the same track in the same queue. A retry receives the same
-replacement item ID. Only
+replacement item ID. The signed current-item reference also lets the group
+seek a track it has already reached, even if the MA queue still reports the
+previous song. Only
 ordinary prefetches get the next song while the reservation is pending.
 HA uses the returned reservation ID to wait for the replacement. Alexa
 still measures its on-device progress from the start of the replacement stream.

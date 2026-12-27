@@ -165,25 +165,36 @@ def test_prefetch_cannot_open_the_next_source_while_the_current_track_is_playing
     assert client.get(audio).status_code == 404
 
 
-@mark.parametrize("position", [0, 15])
+@mark.parametrize(("position", "advanced"), [(0, False), (15, False), (15, True)])
 def test_group_seek_replaces_the_current_stream_in_the_active_queue(
-    client: FlaskClient, monkeypatch: MonkeyPatch, position: int
+    client: FlaskClient, monkeypatch: MonkeyPatch, position: int, advanced: bool
 ) -> None:
     """
     An authorized HA seek waits for an explicit signed Next. The replacement
     has a distinct Alexa item ID but plays the same MA track in the same queue.
     Alexa retries receive that same replacement, and it can still prefetch
-    its ordinary successor by referencing the new ID.
+    its ordinary successor by referencing the new ID. If Alexa already
+    advanced, its signed reference authorizes seeking the successor.
     """
     _configure(monkeypatch)
-    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+
+    async def seek_queue(queue_id: str) -> list[dict[str, object]]:
+        """Keep a successor available after Alexa moves past MA's track."""
+        return [
+            *await _read_queue(queue_id),
+            {"queue_item_id": "item-d", "name": "Later track", "duration": 95},
+        ]
+
+    monkeypatch.setattr(dashboard_music, "_queue_items", seek_queue)
     monkeypatch.setattr(_request_verifier, "verify", lambda *args: None)
     seek_path = "/dashboard-music/seek"
     token = "seek-report-token" * 3
     auth = {"Authorization": "Bearer " + token}
     monkeypatch.setenv("DASHBOARD_MUSIC_REPORT_TOKEN", token)
     references: list[dict[str, str]] = []
-    commands: list[tuple[str, str, int]] = []
+    commands: list[tuple[str, str, int, str | None]] = []
+    sought_item = "item-c" if advanced else "item-b"
+    next_item = "item-d" if advanced else "item-c"
 
     def dispatch() -> None:
         """Simulate the single launch Alexa needs before the seek is possible."""
@@ -196,13 +207,18 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
             "playbackMethod"
         ]
         references.append(
-            {"contentId": content_id, "queueId": playback["id"], "id": "item-b"}
+            {"contentId": content_id, "queueId": playback["id"], "id": sought_item}
         )
 
-    async def replace_stream(queue: str, item: str, requested_position: int) -> None:
+    async def replace_stream(
+        queue: str, item: str, requested_position: int, previous: str | None = None
+    ) -> None:
         """Return the stream MA would start at the requested track position."""
-        commands.append((queue, item, requested_position))
-        pushed = {**_push(), "streamUrl": START.replace("/session/", "/seek-session/")}
+        commands.append((queue, item, requested_position, previous))
+        source = START.replace("/session/", "/seek-session/").replace(
+            "/item-b/", f"/{sought_item}/"
+        )
+        pushed = {**_push(), "streamUrl": source}
         other = client.application.test_client()
         answer = await asyncio.to_thread(other.post, PUSH_PATH, auth=AUTH, json=pushed)
         assert answer.status_code == 200
@@ -211,7 +227,9 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     monkeypatch.setattr(dashboard_music, "_play_replacement", replace_stream)
     assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
     seek = {
-        "title": "Selected track (Extended Mix)",
+        "title": "Upcoming track (Acoustic)"
+        if advanced
+        else "Selected track (Extended Mix)",
         "playlist": "Dashboard Music",
         "position": position,
     }
@@ -223,7 +241,8 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     ref = {"currentItemReference": references[0]}
     prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", ref)
     assert (
-        client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"] == "item-c"
+        client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"]
+        == next_item
     )
     assert commands == []
 
@@ -245,14 +264,15 @@ def test_group_seek_replaces_the_current_stream_in_the_active_queue(
     ref = {"currentItemReference": {**references[0], "id": replacement["id"]}}
     prefetch = _directive("Alexa.Audio.PlayQueue", "GetNextItem", ref)
     assert (
-        client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"] == "item-c"
+        client.post(SKILL_PATH, json=prefetch).json["payload"]["item"]["id"]
+        == next_item
     )
 
     completed = client.post(
         seek_path, headers=auth, json={"wait_for": reservation.json["reservation"]}
     )
     assert completed.status_code == 204
-    assert commands == [(GROUP, "item-b", position)]
+    assert commands == [(GROUP, sought_item, position, "item-b" if advanced else None)]
     assert len(references) == 1
     assert dashboard_music._playback.alexa_queue_id == references[0]["queueId"]
 
