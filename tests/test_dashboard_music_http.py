@@ -399,13 +399,14 @@ def test_native_handoff_reads_ma_queue_and_answers_alexa(
     assert client.post(SKILL_PATH, json=next_item).json["payload"] == {
         "isQueueFinished": True
     }
-    reference["id"] = "item-b"
+    reference["id"] = "item-a"
     previous = _directive(
         "Alexa.Audio.PlayQueue", "GetPreviousItem", {"currentItemReference": reference}
     )
-    prior = client.post(SKILL_PATH, json=previous).json["payload"]["item"]
-    assert prior["id"] == "item-a"
-    assert prior["metadata"]["art"] == {"sources": []}
+    assert (
+        client.post(SKILL_PATH, json=previous).json["payload"]["type"]
+        == "ITEM_NOT_FOUND"
+    )
 
     other_user = _directive(
         "Alexa.Media.Playback", "Initiate", {"contentId": content_id}, "account-b"
@@ -432,6 +433,66 @@ def test_custom_playback_and_group_metadata_do_not_launch(
     assert update.json == {"status": "ok", "pageLive": False}
     assert client.get("/ma/latest-url", auth=AUTH).json["playerId"] == "another-echo"
     assert dashboard_music._playback is None
+
+
+@mark.parametrize(("source", "target"), [("item-b", "item-a"), ("item-c", "item-b")])
+def test_previous_plays_the_preceding_item_in_the_same_native_queue(
+    client: FlaskClient, monkeypatch: MonkeyPatch, source: str, target: str
+) -> None:
+    """
+    Signed Previous selects the predecessor from Alexa's current reference,
+    even if Alexa advanced past the MA cursor. MA creates a new audio session
+    for that item without another Alexa launch. A retry reuses the stream.
+    """
+    _configure(monkeypatch)
+    monkeypatch.setattr(dashboard_music, "_queue_items", _read_queue)
+    monkeypatch.setattr(_request_verifier, "verify", lambda *args: None)
+    launches: list[str] = []
+    commands: list[str] = []
+
+    def dispatch() -> None:
+        """Bind the initial native queue to the signed Alexa account."""
+        content = client.post(SKILL_PATH, json=_search()).json["payload"]["content"]
+        launches.append(content["id"])
+        initiate = _directive(
+            "Alexa.Media.Playback", "Initiate", {"contentId": content["id"]}
+        )
+        assert (
+            "playbackMethod" in client.post(SKILL_PATH, json=initiate).json["payload"]
+        )
+
+    async def replace(queue_id: str, item_id: str) -> None:
+        """Send the URL that MA produces after selecting the actual previous item."""
+        assert queue_id == GROUP
+        commands.append(item_id)
+        url = START.replace("/session/", "/previous-session/").replace(
+            "/item-b/", f"/{item_id}/"
+        )
+        other = client.application.test_client()
+        response = await asyncio.to_thread(
+            other.post, PUSH_PATH, auth=AUTH, json={**_push(), "streamUrl": url}
+        )
+        assert response.status_code == 200
+
+    monkeypatch.setattr(dashboard_music, "_dispatch", dispatch)
+    monkeypatch.setattr(dashboard_music, "_play_replacement", replace)
+    assert client.post(PUSH_PATH, auth=AUTH, json=_push()).status_code == 200
+    directive = _directive(
+        "Alexa.Audio.PlayQueue",
+        "GetPreviousItem",
+        {"currentItemReference": {"contentId": launches[0], "id": source}},
+    )
+    directive["header"]["messageId"] = "same-previous-button-request"
+    for _ in range(2):
+        reply = client.post(SKILL_PATH, json=directive).json
+        assert reply["header"]["name"] == "GetPreviousItem.Response"
+        assert reply["payload"]["item"]["id"] == target
+        assert (
+            f"/previous-session/{GROUP}/{target}/"
+            in reply["payload"]["item"]["stream"]["uri"]
+        )
+    assert commands == [target]
+    assert len(launches) == 1
 
 
 @mark.parametrize("late", (False, True))

@@ -123,13 +123,14 @@ _retired_queue: RetiredQueue | None = None
 
 @dataclass(frozen=True)
 class SkipRequest:
-    """Bind a user-requested advance to one MA replacement stream push."""
+    """Bind a signed track change to one MA replacement stream push."""
 
     before: Playback
     item_id: str
     deadline: float
     replacement_id: str = ""
     seek_position: int = 0
+    callback_id: str | None = None
 
 
 _skip_request: SkipRequest | None = None
@@ -783,23 +784,37 @@ def _accept_skip_push(payload: Mapping[str, object], stream_url: str) -> bool | 
         return True
 
 
-def _voice_next(
+def _replace_group_item(
     directive: Mapping[str, object],
     before: Playback,
     item_id: str,
     seek_position: int | None = None,
 ) -> dict[str, Any]:
-    """Ask MA to replace the stream in response to a signed Next callback."""
+    """Replace the stream while keeping Alexa's current queue open."""
     global _skip_request
     started = monotonic()
+    callback_id = obj(directive.get("header")).get("messageId")
     request = SkipRequest(
         before,
         item_id,
         started + SKIP_BUDGET_SECONDS,
         replacement_id=uuid4().hex if seek_position is not None else "",
         seek_position=seek_position or 0,
+        callback_id=callback_id if isinstance(callback_id, str) else None,
     )
     with _state_lock:
+        prior = _skip_request
+        if (
+            callback_id
+            and prior is not None
+            and callback_id == prior.callback_id
+            and prior.before is not before
+            and before.tracks[before.start_index].item_id == item_id
+        ):
+            # Alexa can retry a signed button press after MA has adopted it.
+            # The current snapshot already contains the requested replacement.
+            return handle_playback(directive, before)
+
         if (
             _playback is not before
             or not _initiated.is_set()
@@ -840,7 +855,7 @@ def _voice_next(
         InvalidServerVersion,
         MusicAssistantError,
     ) as exc:
-        logger.warning("Alexa voice skip control call ended (%s)", type(exc).__name__)
+        logger.warning("Alexa track change control call ended (%s)", type(exc).__name__)
 
     with _state_lock:
         after = _playback
@@ -851,13 +866,13 @@ def _voice_next(
             or after.tracks[after.start_index].item_id != item_id
         ):
             return error(
-                "INTERNAL_ERROR", "Music Assistant could not start the next track."
+                "INTERNAL_ERROR", "Music Assistant could not start the requested track."
             )
 
         if seek_position is not None:
             logger.info("Alexa group seek prepared in %.2fs", monotonic() - started)
             return continued_item(after)
-        logger.info("Alexa voice skip prepared in %.2fs", monotonic() - started)
+        logger.info("Alexa track change prepared in %.2fs", monotonic() - started)
         return handle_playback(directive, after)
 
 
@@ -910,7 +925,7 @@ def _seek_next(
     # MA sends a new stream URL back to this worker while the callback waits.
     # Publishing the claim before releasing the lock prevents double seeks.
     try:
-        answer = _voice_next(directive, playback, track.item_id, seek.position)
+        answer = _replace_group_item(directive, playback, track.item_id, seek.position)
         with _state_lock:
             seek.result = answer
             if _playback and "item" in answer["payload"]:
@@ -1003,6 +1018,7 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
     user = user_id(payload)
     operation = header.get("namespace"), header.get("name")
     next_item = operation == (AUDIO_QUEUE, "GetNextItem")
+    previous_item = operation == (AUDIO_QUEUE, "GetPreviousItem")
     explicit_next = next_item and payload.get("isUserInitiated") is True
     with _state_lock:
         retired = _retired_queue
@@ -1074,6 +1090,15 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
             return response
 
     answer = handle_playback(directive, playback)
+    if previous_item:
+        item_id = obj(obj(answer.get("payload")).get("item")).get("id")
+        index = playback.index_for_item(item_id)
+        if index is not None:
+            return _replace_group_item(
+                directive, playback, playback.tracks[index].item_id
+            )
+        return answer
+
     if explicit_next:
         item_id = obj(obj(answer.get("payload")).get("item")).get("id")
         index = playback.index_for_item(item_id)
@@ -1083,7 +1108,9 @@ def handle_directive(directive: Mapping[str, object]) -> dict[str, Any]:
         return (
             seek_answer
             if seek_answer is not None
-            else _voice_next(directive, playback, playback.tracks[index].item_id)
+            else _replace_group_item(
+                directive, playback, playback.tracks[index].item_id
+            )
         )
     if next_item:
         return _prefetch_response(

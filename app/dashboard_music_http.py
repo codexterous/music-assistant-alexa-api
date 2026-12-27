@@ -141,6 +141,12 @@ def _handle_signed_directive() -> Response:
             payload.get("isUserInitiated") is True,
             answer.get("type") or ("item" if "item" in answer else "end of queue"),
         )
+    if (header.get("namespace"), header.get("name")) == (
+        "Alexa.Audio.PlayQueue",
+        "GetPreviousItem",
+    ):
+        answer = obj(result.get("payload"))
+        dashboard_music.logger.info("Alexa previous: %s", answer.get("type") or "item")
     return jsonify(result)
 
 
